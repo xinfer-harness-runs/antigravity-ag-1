@@ -1,0 +1,64 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-guandan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-guandan}
+      POSTGRES_DB: ${POSTGRES_DB:-guandan}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-guandan} -d ${POSTGRES_DB:-guandan}"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  server:
+    build: .
+    environment:
+      PORT: "3000"
+      DOCKER: "1"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-guandan}:${POSTGRES_PASSWORD:-guandan}@db:5432/${POSTGRES_DB:-guandan}
+      TEST_MODE: ${TEST_MODE:-0}
+      AI_MODEL: ${AI_MODEL:-fake}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      BUILD_LABEL: ${BUILD_LABEL:-}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-}
+      SMTP_URL: ${SMTP_URL:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  proxy:
+    build: .
+    command: ["node", "dist/server/server/proxy.js"]
+    environment:
+      PORT: "8080"
+      UPSTREAM_SERVICE: server
+      UPSTREAM_PORT: "3000"
+    ports:
+      - "8080:8080"
+    depends_on:
+      server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:
