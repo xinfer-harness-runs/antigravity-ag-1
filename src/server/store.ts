@@ -27,6 +27,24 @@ export interface TableRecord {
   clockSeconds: number;
   botDelayMs: number;
   turnDeadline: number | null;
+  ownerCopy?: string | null;
+  ownerEpoch?: number;
+}
+
+export interface ServerCopyRecord {
+  copyName: string;
+  address: string;
+  cpu: number;
+  memory: number;
+  tablesCount: number;
+  stopping: boolean;
+  lastHeartbeat: Date;
+}
+
+export interface TestEmailRecord {
+  to: string;
+  subject: string;
+  text: string;
 }
 
 export interface UserRecord {
@@ -73,10 +91,30 @@ export interface TableStore {
   close(): Promise<void>;
 
   // Tables
-  saveTable(table: TableRecord): Promise<void>;
+  saveTable(table: TableRecord, expectedEpoch?: number): Promise<boolean>;
   getTable(tableId: string): Promise<TableRecord | null>;
   getTableByToken(token: string): Promise<{ table: TableRecord; seat: Seat } | null>;
+  getTableOwner(tableId: string): Promise<{ ownerCopy: string | null; ownerEpoch: number } | null>;
   listTables(): Promise<TableRecord[]>;
+
+  // Cluster coordination (Group 3)
+  upsertCopyHeartbeat(input: {
+    copyName: string;
+    address: string;
+    cpu: number;
+    memory: number;
+    tablesCount: number;
+    stopping: boolean;
+  }): Promise<void>;
+  markCopyStopping(copyName: string): Promise<void>;
+  listActiveCopies(leaseTimeoutMs: number): Promise<ServerCopyRecord[]>;
+  getCopy(copyName: string): Promise<ServerCopyRecord | null>;
+  pickPlacementCopy(leaseTimeoutMs: number, busyThreshold?: number): Promise<ServerCopyRecord | null>;
+  releaseOwnedTables(copyName: string): Promise<void>;
+  claimOrphanedTables(copyName: string, leaseTimeoutMs: number, limit?: number): Promise<TableRecord[]>;
+  claimTable(tableId: string, copyName: string, leaseTimeoutMs: number): Promise<TableRecord | null>;
+  recordTestEmail(email: TestEmailRecord): Promise<void>;
+  listTestEmails(to?: string): Promise<TestEmailRecord[]>;
 
   // Users & sessions
   createUser(input: {
@@ -122,6 +160,8 @@ export interface TableStore {
 export class MemoryTableStore implements TableStore {
   private readonly tables = new Map<string, TableRecord>();
   private readonly tokenIndex = new Map<string, { tableId: string; seat: Seat }>();
+  private readonly copies = new Map<string, ServerCopyRecord>();
+  private readonly testEmails: TestEmailRecord[] = [];
   private readonly users = new Map<string, UserRecord>();
   private readonly usersByEmail = new Map<string, string>();
   private readonly sessions = new Map<string, string>();
@@ -133,13 +173,20 @@ export class MemoryTableStore implements TableStore {
   async init(): Promise<void> {}
   async close(): Promise<void> {}
 
-  async saveTable(table: TableRecord): Promise<void> {
+  async saveTable(table: TableRecord, expectedEpoch?: number): Promise<boolean> {
+    const existing = this.tables.get(table.tableId);
+    if (expectedEpoch !== undefined && existing) {
+      if (existing.ownerCopy !== table.ownerCopy || (existing.ownerEpoch ?? 1) !== expectedEpoch) {
+        return false;
+      }
+    }
     this.tables.set(table.tableId, table);
     for (const s of table.seats) {
       if (s.token) {
         this.tokenIndex.set(s.token, { tableId: table.tableId, seat: s.seat });
       }
     }
+    return true;
   }
 
   async getTable(tableId: string): Promise<TableRecord | null> {
@@ -154,8 +201,113 @@ export class MemoryTableStore implements TableStore {
     return { table, seat: entry.seat };
   }
 
+  async getTableOwner(tableId: string): Promise<{ ownerCopy: string | null; ownerEpoch: number } | null> {
+    const table = this.tables.get(tableId);
+    if (!table) return null;
+    return { ownerCopy: table.ownerCopy ?? null, ownerEpoch: table.ownerEpoch ?? 1 };
+  }
+
   async listTables(): Promise<TableRecord[]> {
     return Array.from(this.tables.values());
+  }
+
+  async upsertCopyHeartbeat(input: {
+    copyName: string;
+    address: string;
+    cpu: number;
+    memory: number;
+    tablesCount: number;
+    stopping: boolean;
+  }): Promise<void> {
+    this.copies.set(input.copyName, { ...input, lastHeartbeat: new Date() });
+  }
+
+  async markCopyStopping(copyName: string): Promise<void> {
+    const existing = this.copies.get(copyName);
+    if (existing) {
+      existing.stopping = true;
+    }
+  }
+
+  async listActiveCopies(leaseTimeoutMs: number): Promise<ServerCopyRecord[]> {
+    const cutoff = Date.now() - leaseTimeoutMs;
+    const out: ServerCopyRecord[] = [];
+    for (const c of this.copies.values()) {
+      if (!c.stopping && c.lastHeartbeat.getTime() > cutoff) {
+        out.push({ ...c });
+      }
+    }
+    return out;
+  }
+
+  async getCopy(copyName: string): Promise<ServerCopyRecord | null> {
+    const c = this.copies.get(copyName);
+    return c ? { ...c } : null;
+  }
+
+  async pickPlacementCopy(leaseTimeoutMs: number, busyThreshold = 0.8): Promise<ServerCopyRecord | null> {
+    const active = await this.listActiveCopies(leaseTimeoutMs);
+    const eligible = active.filter((c) => c.cpu <= busyThreshold && c.memory <= busyThreshold);
+    if (eligible.length === 0) return null;
+    eligible.sort((a, b) => a.tablesCount - b.tablesCount || a.copyName.localeCompare(b.copyName));
+    const chosen = eligible[0];
+    const stored = this.copies.get(chosen.copyName);
+    if (stored) stored.tablesCount += 1;
+    return chosen;
+  }
+
+  async releaseOwnedTables(copyName: string): Promise<void> {
+    for (const t of this.tables.values()) {
+      if (t.ownerCopy === copyName) {
+        t.ownerCopy = null;
+      }
+    }
+  }
+
+  private isCopyAlive(copyName: string | null | undefined, leaseTimeoutMs: number): boolean {
+    if (!copyName) return false;
+    const c = this.copies.get(copyName);
+    if (!c || c.stopping) return false;
+    return Date.now() - c.lastHeartbeat.getTime() < leaseTimeoutMs;
+  }
+
+  async claimOrphanedTables(copyName: string, leaseTimeoutMs: number, limit = 100): Promise<TableRecord[]> {
+    const claimed: TableRecord[] = [];
+    for (const t of this.tables.values()) {
+      if (claimed.length >= limit) break;
+      if (t.state.phase === 'matchOver') continue;
+      if (t.ownerCopy === copyName) continue;
+      if (!this.isCopyAlive(t.ownerCopy, leaseTimeoutMs)) {
+        t.ownerCopy = copyName;
+        t.ownerEpoch = (t.ownerEpoch ?? 1) + 1;
+        claimed.push(t);
+      }
+    }
+    return claimed;
+  }
+
+  async claimTable(tableId: string, copyName: string, leaseTimeoutMs: number): Promise<TableRecord | null> {
+    const t = this.tables.get(tableId);
+    if (!t) return null;
+    if (t.ownerCopy === copyName) return t;
+    if (this.isCopyAlive(t.ownerCopy, leaseTimeoutMs)) return null;
+    t.ownerCopy = copyName;
+    t.ownerEpoch = (t.ownerEpoch ?? 1) + 1;
+    return t;
+  }
+
+  async recordTestEmail(email: TestEmailRecord): Promise<void> {
+    this.testEmails.push({
+      to: email.to.trim().toLowerCase(),
+      subject: email.subject,
+      text: email.text,
+    });
+  }
+
+  async listTestEmails(to?: string): Promise<TestEmailRecord[]> {
+    if (!to) return [...this.testEmails];
+    const norm = to.trim().toLowerCase();
+    return this.testEmails.filter((e) => e.to === norm);
   }
 
   async createUser(input: {
