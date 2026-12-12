@@ -12,6 +12,7 @@ import { hashPassword, verifyPassword, generateSixDigitCode } from './auth.js';
 import { createEmailService } from './email.js';
 import { createTurnstileVerifier } from './turnstile.js';
 import type { ModelPlayerOptions } from './aiPlayer.js';
+import { VoiceRelayManager } from './voiceRelay.js';
 
 export interface ServerOptions {
   port?: number;
@@ -813,10 +814,14 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const voiceRelay = new VoiceRelayManager({
+    pingIntervalMs: options.pingIntervalMs,
+    pongTimeoutMs: options.pongTimeoutMs,
+  });
 
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/ws') {
+    if (url.pathname !== '/ws' && url.pathname !== '/ws/voice') {
       socket.destroy();
       return;
     }
@@ -828,6 +833,8 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
       return;
     }
 
+    const isVoice = url.pathname === '/ws/voice';
+
     void manager.getTableByToken(token).then((found) => {
       wss.handleUpgrade(request, socket, head, (ws) => {
         if (!found) {
@@ -835,6 +842,15 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
           return;
         }
         const { table, seat } = found;
+        if (isVoice) {
+          if (!table.roomVoice) {
+            ws.close(4003, 'Room voice is not enabled on this table');
+            return;
+          }
+          voiceRelay.register(table.tableId, seat, ws);
+          return;
+        }
+
         manager.registerConnection(table, seat, ws);
 
         ws.on('message', (data) => {
@@ -863,6 +879,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     if (closedOnce) return;
     closedOnce = true;
     stopping = true;
+    voiceRelay.closeAll();
     manager.closeAll();
     wss.close();
     await new Promise<void>((resolve) => {
