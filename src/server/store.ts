@@ -17,6 +17,7 @@ export interface TableRecord {
   matchId: string;
   isTest: boolean;
   isPrivate: boolean;
+  roomVoice: boolean;
   creatorId: string | null;
   started: boolean;
   aiModel: string | null;

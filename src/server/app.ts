@@ -355,6 +355,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
       const isPrivate = req.body?.private !== false;
       if (isPrivate) {
+        const roomVoice = req.body?.roomVoice !== false;
         const table = await manager.createTable({
           seats: [{ userId: user.userId }, 'empty', 'empty', 'empty'],
           displayNames: [user.displayName, '', '', ''],
@@ -362,6 +363,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
           botDelayMs: 600,
           isTest: false,
           isPrivate: true,
+          roomVoice,
           creatorId: user.userId,
         });
         res.status(201).json({
@@ -372,7 +374,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         return;
       }
 
-      // Signed-in start a table with three bots
+      // Signed-in start a table with three bots (R54: never has room voice)
       const table = await manager.createTable({
         seats: [{ userId: user.userId }, 'bot', 'bot', 'bot'],
         displayNames: [user.displayName, 'Bot 2', 'Bot 3', 'Bot 4'],
@@ -380,6 +382,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         botDelayMs: 600,
         isTest: false,
         isPrivate: false,
+        roomVoice: false,
         creatorId: user.userId,
       });
       await manager.startNextHand(table.tableId);
@@ -413,6 +416,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         tableId: table.tableId,
         matchId: table.matchId,
         isPrivate: table.isPrivate,
+        roomVoice: table.roomVoice,
         creatorId: table.creatorId,
         started: table.started,
         seats: table.seats.map((s) => ({

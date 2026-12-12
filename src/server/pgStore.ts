@@ -143,6 +143,7 @@ export class PostgresStore implements TableStore {
     const pendingTrib = Array.isArray(raw?.state?.pendingTributeCards) ? raw.state.pendingTributeCards : [];
     return {
       ...raw,
+      roomVoice: Boolean(raw.roomVoice),
       state: {
         ...raw.state,
         passedSinceTop: new Set<Seat>(passed),

@@ -32,6 +32,7 @@ export interface CreateTableOptions {
   botDelayMs?: number;
   isTest?: boolean;
   isPrivate?: boolean;
+  roomVoice?: boolean;
   creatorId?: string | null;
   aiModel?: string | null;
 }
@@ -71,6 +72,7 @@ export interface ClientStateMessage {
   timeout: { seat: Seat; action: 'pass' | 'tribute' | 'returnTribute' | 'wait' } | null;
   turnDeadline: number | null;
   clockSeconds: number;
+  roomVoice: boolean;
 }
 
 const MAX_WS_BUFFERED_BYTES = 1_000_000;
@@ -200,6 +202,7 @@ export class TableManager {
       matchId,
       isTest: Boolean(options.isTest),
       isPrivate: Boolean(options.isPrivate),
+      roomVoice: Boolean(options.isPrivate && options.roomVoice),
       creatorId: options.creatorId ?? null,
       started: false,
       aiModel: options.aiModel ?? null,
@@ -656,6 +659,7 @@ export class TableManager {
       timeout: s.timeout ? { ...s.timeout } : null,
       turnDeadline: table.turnDeadline,
       clockSeconds: table.clockSeconds,
+      roomVoice: table.roomVoice,
     };
   }
 
