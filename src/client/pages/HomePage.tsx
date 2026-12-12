@@ -1,27 +1,68 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { TEXT, type Lang } from '../i18n.js';
+import { authHeaders, type AuthUser } from '../auth.js';
+
+interface InvitationItem {
+  tableId: string;
+  creatorId: string;
+  creatorName: string;
+}
 
 interface HomePageProps {
   lang: Lang;
+  auth: AuthUser | null;
   onStartTable: (tableId: string, token: string) => void;
+  onNavigate: (path: string) => void;
 }
 
-export const HomePage: React.FC<HomePageProps> = ({ lang, onStartTable }) => {
+export const HomePage: React.FC<HomePageProps> = ({ lang, auth, onStartTable, onNavigate }) => {
   const t = TEXT[lang];
-  const [displayName, setDisplayName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invitations, setInvitations] = useState<InvitationItem[]>([]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    if (!auth) {
+      setInvitations([]);
+      return;
+    }
+    let cancelled = false;
+    const loadInvitations = async () => {
+      try {
+        const res = await fetch('/api/invitations', { headers: authHeaders(auth.token) });
+        if (!cancelled && res.ok) {
+          const data = (await res.json()) as InvitationItem[];
+          setInvitations(data);
+        }
+      } catch {
+        // ignore polling errors
+      }
+    };
+    void loadInvitations();
+    const id = window.setInterval(() => {
+      void loadInvitations();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [auth]);
+
+  const handleLink = (e: React.MouseEvent<HTMLAnchorElement>, path: string) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
-    if (busy) return;
+    onNavigate(path);
+  };
+
+  const handleStartWithBots = async () => {
+    if (!auth || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/quick-start', {
+      const res = await fetch('/api/tables', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ displayName: displayName.trim() || 'Player' }),
+        headers: authHeaders(auth.token),
+        body: JSON.stringify({ private: false }),
       });
       if (!res.ok) {
         throw new Error('Failed to start table');
@@ -30,6 +71,27 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, onStartTable }) => {
       onStartTable(data.tableId, data.seatToken);
     } catch {
       setError(lang === 'zh' ? '开桌失败，请重试。' : 'Could not start a table. Please try again.');
+      setBusy(false);
+    }
+  };
+
+  const handleCreatePrivate = async () => {
+    if (!auth || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/tables', {
+        method: 'POST',
+        headers: authHeaders(auth.token),
+        body: JSON.stringify({ private: true }),
+      });
+      if (!res.ok) {
+        throw new Error('Failed to create private table');
+      }
+      const data = (await res.json()) as { tableId: string };
+      onNavigate(`/tables/${encodeURIComponent(data.tableId)}`);
+    } catch {
+      setError(lang === 'zh' ? '创建私人牌桌失败，请重试。' : 'Could not create a private table. Please try again.');
       setBusy(false);
     }
   };
@@ -56,26 +118,67 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, onStartTable }) => {
           <h1 className="home-heading">{t.brand}</h1>
           <p className="home-sub">{t.brandSub}</p>
           <p className="home-tagline">{t.homeTagline}</p>
-          <form className="home-form" onSubmit={handleSubmit}>
-            <label htmlFor="display-name-input" className="home-label">
-              {t.displayName}
-            </label>
-            <input
-              id="display-name-input"
-              type="text"
-              className="home-input"
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder={lang === 'zh' ? '输入昵称' : 'Enter your name'}
-              autoComplete="nickname"
-            />
-            <button type="submit" className="gold-button home-start-btn" disabled={busy}>
-              {busy ? t.starting : t.startWithBots}
-            </button>
-            {error ? <p className="home-error">{error}</p> : null}
-          </form>
+
+          {!auth ? (
+            <div className="home-auth-links">
+              <a
+                href="/signin"
+                className="gold-button home-signin-link"
+                onClick={(e) => handleLink(e, '/signin')}
+              >
+                {t.signIn}
+              </a>
+              <a
+                href="/signup"
+                className="home-signup-link"
+                onClick={(e) => handleLink(e, '/signup')}
+              >
+                {t.signUp}
+              </a>
+            </div>
+          ) : (
+            <div className="home-form">
+              <button
+                type="button"
+                className="gold-button home-start-btn"
+                disabled={busy}
+                onClick={() => void handleStartWithBots()}
+              >
+                {busy ? t.starting : t.startWithBots}
+              </button>
+              <button
+                type="button"
+                className="felt-outline-button home-private-btn"
+                disabled={busy}
+                onClick={() => void handleCreatePrivate()}
+              >
+                {t.createPrivateTable}
+              </button>
+              {error ? <p className="home-error">{error}</p> : null}
+            </div>
+          )}
         </div>
       </section>
+
+      {auth ? (
+        <section className="invitations-section">
+          <h2 className="invitations-heading">{t.invitations}</h2>
+          {invitations.length === 0 ? <p className="invitations-empty">{t.noInvitations}</p> : null}
+          <ul className="invitations-list" aria-label={t.invitations}>
+            {invitations.map((inv) => (
+              <li key={inv.tableId} className="invitation-item">
+                <a
+                  href={`/tables/${encodeURIComponent(inv.tableId)}`}
+                  className="invitation-link"
+                  onClick={(e) => handleLink(e, `/tables/${encodeURIComponent(inv.tableId)}`)}
+                >
+                  {inv.creatorName}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
     </main>
   );
 };

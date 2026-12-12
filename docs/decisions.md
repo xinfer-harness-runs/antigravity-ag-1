@@ -13,3 +13,11 @@ Decisions made while building, newest last. For each: the date, the decision, an
 ## 2026-12-12: Auto-detect Chromium executable in Playwright config
 - **Decision:** In `playwright.config.ts`, prefer Playwright's bundled Chromium (`chromium.executablePath()`) when present, and only fall back to system Chrome/Chromium (`/usr/bin/google-chrome`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`) when Playwright's browser is not installed (unless overridden via `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` or `CHROME_PATH`).
 - **Reason:** Hardcoding `/usr/bin/google-chrome` breaks on clean environments where Playwright's own Chromium is installed instead of system Google Chrome.
+
+## 2026-12-12: Group 2 auth, Postgres persistence, and test compatibility
+- **Decision:** Store sign-in sessions in a Postgres `sessions` table and hash passwords with Node's async `crypto.scrypt` (`N=16384, r=8, p=1`). Serialize `MatchState`'s `Set` (`passedSinceTop`) and `Map` (`pendingTributeCards`) fields explicitly to/from JSONB when saving/loading tables in Postgres.
+- **Reason:** Database-backed sessions survive restarts (R46) and make password-reset token invalidation immediate and atomic (`DELETE FROM sessions WHERE user_id = $1`, R37). Async `scrypt` easily meets R45 (20 concurrent sign-ups and sign-ins in under 1 second) without native dependencies. Explicit `Set`/`Map` serialization preserves exact rules engine state across server restarts.
+
+## 2026-12-12: Group 2 home page auth flow in Group 1 E2E tests
+- **Decision:** Update `tests/e2e/table.spec.ts` so the home-page and phone quick-start tests check the Group 2 signed-out home page (`Sign in` / `Sign up`) and sign in before clicking `Start a table with three bots`, while keeping `POST /api/quick-start` working unauthenticated only when `TEST_MODE=1` (requiring Bearer auth otherwise).
+- **Reason:** Group 2 requires users to be signed in to create or join tables (R30, R75, section 4.5), while keeping Group 1's integration test suite passing unmodified.

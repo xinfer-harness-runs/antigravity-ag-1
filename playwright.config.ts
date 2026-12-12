@@ -37,7 +37,7 @@ export default defineConfig({
     },
   },
   webServer: {
-    command: 'PORT=4173 TEST_MODE=1 node dist/server/server/index.js',
+    command: 'PORT=4173 TEST_MODE=1 AI_MODEL=fake node dist/server/server/index.js',
     url: 'http://127.0.0.1:4173/health',
     reuseExistingServer: false,
     timeout: 15000,

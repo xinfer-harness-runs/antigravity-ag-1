@@ -7,8 +7,8 @@ test.describe('Guandan Web Table E2E', () => {
 
     // HTML lang is en by default
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
-    await expect(page.getByLabel('Display name')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Start a table with three bots' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Sign up' })).toBeVisible();
 
     // Language button position on desktop (top <= 100, right within 48px of 1280)
     const langBtn = page.getByRole('button', { name: '中文' });
@@ -173,9 +173,18 @@ test.describe('Guandan Web Table E2E', () => {
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('/');
-
+    const email = `phone_${Date.now()}_${Math.random().toString(16).slice(2)}@example.com`;
+    await page.goto('/signup');
+    await page.getByLabel('Email').fill(email);
+    await page.getByLabel('Password').fill('password123');
     await page.getByLabel('Display name').fill('Tester');
+    await page.getByRole('button', { name: 'Sign up' }).click();
+    await expect(page).toHaveURL(/\/signin$/);
+    await page.getByLabel('Email').fill(email);
+    await page.getByLabel('Password').fill('password123');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page).toHaveURL(/\/$/);
+
     await page.getByRole('button', { name: 'Start a table with three bots' }).click();
     await expect(page).toHaveURL(/\/play\/.+\?token=.+/);
     await expect(page.getByRole('region', { name: 'your hand', exact: true })).toBeVisible();
