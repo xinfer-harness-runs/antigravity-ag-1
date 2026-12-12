@@ -1,4 +1,29 @@
-import { defineConfig } from '@playwright/test';
+import fs from 'node:fs';
+import { defineConfig, chromium } from '@playwright/test';
+
+function resolveExecutablePath(): string | undefined {
+  for (const envVar of [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH, process.env.CHROME_PATH]) {
+    if (envVar && fs.existsSync(envVar)) {
+      return envVar;
+    }
+  }
+  try {
+    const pwPath = chromium.executablePath();
+    if (pwPath && fs.existsSync(pwPath)) {
+      return undefined;
+    }
+  } catch {
+    // ignore if Playwright browser is not installed
+  }
+  for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+const executablePath = resolveExecutablePath();
 
 export default defineConfig({
   testDir: 'tests/e2e',
@@ -7,7 +32,7 @@ export default defineConfig({
   use: {
     baseURL: 'http://127.0.0.1:4173',
     launchOptions: {
-      executablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome',
+      ...(executablePath ? { executablePath } : {}),
       args: ['--no-sandbox', '--disable-setuid-sandbox'],
     },
   },

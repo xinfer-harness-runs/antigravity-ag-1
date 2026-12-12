@@ -9,3 +9,7 @@ Decisions made while building, newest last. For each: the date, the decision, an
 ## 2026-12-12: Extra countdown fields in state message
 - **Decision:** Include `turnDeadline` (Unix timestamp in milliseconds, or `null`) and `clockSeconds` alongside the required section 4.2 fields in WebSocket `state` messages.
 - **Reason:** Allows the web client to render an accurate countdown timer on every seat's turn and preserve the remaining time across page reloads (R21) without guessing from local arrival time.
+
+## 2026-12-12: Auto-detect Chromium executable in Playwright config
+- **Decision:** In `playwright.config.ts`, prefer Playwright's bundled Chromium (`chromium.executablePath()`) when present, and only fall back to system Chrome/Chromium (`/usr/bin/google-chrome`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`) when Playwright's browser is not installed (unless overridden via `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` or `CHROME_PATH`).
+- **Reason:** Hardcoding `/usr/bin/google-chrome` breaks on clean environments where Playwright's own Chromium is installed instead of system Google Chrome.
