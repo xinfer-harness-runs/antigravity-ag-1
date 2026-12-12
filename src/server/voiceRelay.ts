@@ -132,12 +132,22 @@ export class VoiceRelayManager {
     }
   }
 
-  closeAll(): void {
-    this.closed = true;
-    if (this.pingTimer) {
-      clearInterval(this.pingTimer);
-      this.pingTimer = null;
+  closeTable(tableId: string): void {
+    const tableRoom = this.rooms.get(tableId);
+    if (!tableRoom) return;
+    for (const conns of tableRoom.values()) {
+      for (const ws of conns) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
     }
+    this.rooms.delete(tableId);
+  }
+
+  closeAllRooms(): void {
     for (const tableRoom of this.rooms.values()) {
       for (const conns of tableRoom.values()) {
         for (const ws of conns) {
@@ -150,5 +160,14 @@ export class VoiceRelayManager {
       }
     }
     this.rooms.clear();
+  }
+
+  closeAll(): void {
+    this.closed = true;
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.closeAllRooms();
   }
 }

@@ -36,6 +36,8 @@ export interface ServerOptions {
   turnstileVerifyFn?: (token: string) => Promise<boolean>;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  leaseTimeoutMs?: number;
   loadOverride?: ResourceLoad | null;
 }
 
@@ -80,10 +82,16 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
   await store.init();
 
+  const copyName = options.copyName ?? process.env.COPY_NAME ?? os.hostname();
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 2000;
+  const leaseTimeoutMs = options.leaseTimeoutMs ?? 6000;
+  const resourceMonitor = new ResourceMonitor({ initialOverride: options.loadOverride });
+
   const emailService = createEmailService({
     provider: options.emailProvider,
     smtpUrl: options.smtpUrl,
     emailFrom: options.emailFrom,
+    store,
   });
 
   const turnstile = createTurnstileVerifier({
@@ -93,18 +101,110 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     verifyFn: options.turnstileVerifyFn,
   });
 
+  const voiceRelay = new VoiceRelayManager({
+    pingIntervalMs: options.pingIntervalMs,
+    pongTimeoutMs: options.pongTimeoutMs,
+  });
+
   const manager = new TableManager(store, {
+    copyName,
+    leaseTimeoutMs,
+    onEvictTable: (tableId) => voiceRelay.closeTable(tableId),
     defaultAiModel: options.aiModel,
     modelPlayerOptions: options.modelPlayerOptions,
     pingIntervalMs: options.pingIntervalMs,
     pongTimeoutMs: options.pongTimeoutMs,
   });
 
-  await manager.restoreTables();
-
-  const copyName = options.copyName ?? process.env.COPY_NAME ?? os.hostname();
-  const resourceMonitor = new ResourceMonitor({ initialOverride: options.loadOverride });
   let stopping = false;
+
+  async function forwardHttpRequest(
+    targetAddress: string,
+    req: Request,
+    res: Response,
+    extraHeaders: Record<string, string>,
+  ): Promise<boolean> {
+    try {
+      const headers: Record<string, string> = {
+        ...extraHeaders,
+      };
+      if (req.headers.authorization) {
+        headers.authorization = req.headers.authorization;
+      }
+      if (req.headers['content-type']) {
+        headers['content-type'] = req.headers['content-type'];
+      }
+      const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+      const upstreamRes = await fetch(`${targetAddress}${req.originalUrl}`, {
+        method: req.method,
+        headers,
+        body: hasBody ? JSON.stringify(req.body ?? {}) : undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+      const text = await upstreamRes.text();
+      const ct = upstreamRes.headers.get('content-type');
+      if (ct) res.setHeader('content-type', ct);
+      res.status(upstreamRes.status).send(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function routeTableCreation(req: Request, res: Response): Promise<boolean> {
+    if (req.headers['x-guandan-placed'] === '1') {
+      return false;
+    }
+    const target = await store.pickPlacementCopy(leaseTimeoutMs, 0.8);
+    if (!target) {
+      res.status(503).json({
+        error: 'busy',
+        message: 'All servers are currently busy. Please try again shortly.',
+      });
+      return true;
+    }
+    if (target.copyName === copyName) {
+      return false;
+    }
+    const forwarded = await forwardHttpRequest(target.address, req, res, { 'x-guandan-placed': '1' });
+    if (forwarded) return true;
+
+    // Target copy became unreachable; fall back to local if this copy is not busy
+    const load = resourceMonitor.getLoad();
+    if (!stopping && load.cpu <= 0.8 && load.memory <= 0.8) {
+      return false;
+    }
+    res.status(503).json({
+      error: 'busy',
+      message: 'All servers are currently busy. Please try again shortly.',
+    });
+    return true;
+  }
+
+  async function routeToTableOwner(tableId: string, req: Request, res: Response): Promise<boolean> {
+    if (manager.getOwnedTable(tableId)) {
+      return false;
+    }
+    if (req.headers['x-guandan-forwarded'] === '1') {
+      const claimed = await store.claimTable(tableId, copyName, leaseTimeoutMs);
+      if (claimed) await manager.adoptTable(claimed);
+      return false;
+    }
+    const owner = await store.getTableOwner(tableId);
+    if (!owner) return false;
+    if (owner.ownerCopy && owner.ownerCopy !== copyName) {
+      const copy = await store.getCopy(owner.ownerCopy);
+      if (copy && !copy.stopping && Date.now() - copy.lastHeartbeat.getTime() < leaseTimeoutMs) {
+        const forwarded = await forwardHttpRequest(copy.address, req, res, { 'x-guandan-forwarded': '1' });
+        if (forwarded) return true;
+      }
+    }
+    const claimed = await store.claimTable(tableId, copyName, leaseTimeoutMs);
+    if (claimed) {
+      await manager.adoptTable(claimed);
+    }
+    return false;
+  }
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -364,6 +464,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     asyncRoute(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      if (await routeTableCreation(req, res)) return;
 
       const isPrivate = req.body?.private !== false;
       if (isPrivate) {
@@ -507,8 +608,10 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     asyncRoute(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const tableId = paramStr(req.params.id);
+      if (await routeToTableOwner(tableId, req, res)) return;
 
-      const table = await manager.getTable(paramStr(req.params.id));
+      const table = await manager.getTable(tableId);
       if (!table) {
         res.status(404).json({ error: 'Table not found' });
         return;
@@ -550,8 +653,10 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     asyncRoute(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const tableId = paramStr(req.params.id);
+      if (await routeToTableOwner(tableId, req, res)) return;
 
-      const table = await manager.getTable(paramStr(req.params.id));
+      const table = await manager.getTable(tableId);
       if (!table) {
         res.status(404).json({ error: 'Table not found' });
         return;
@@ -594,8 +699,10 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     asyncRoute(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
+      const tableId = paramStr(req.params.id);
+      if (await routeToTableOwner(tableId, req, res)) return;
 
-      const table = await manager.getTable(paramStr(req.params.id));
+      const table = await manager.getTable(tableId);
       if (!table) {
         res.status(404).json({ error: 'Table not found' });
         return;
@@ -672,6 +779,8 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         res.status(401).json({ error: 'Unauthorized' });
         return;
       }
+      if (await routeTableCreation(req, res)) return;
+
       const rawName = typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
       const displayName = user?.displayName || rawName || 'Player';
       const table = await manager.createTable({
@@ -701,14 +810,30 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     next();
   });
 
-  app.get('/test/emails', (req, res) => {
-    if (emailService.mode !== 'test') {
-      res.status(404).json({ error: 'Test email provider not enabled' });
-      return;
-    }
-    const to = typeof req.query.to === 'string' ? req.query.to : undefined;
-    res.status(200).json(emailService.getTestEmails(to));
-  });
+  app.get(
+    '/test/emails',
+    asyncRoute(async (req, res) => {
+      if (emailService.mode !== 'test') {
+        res.status(404).json({ error: 'Test email provider not enabled' });
+        return;
+      }
+      const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+      const list = await emailService.listTestEmails(to);
+      res.status(200).json(list);
+    }),
+  );
+
+  app.get(
+    '/test/tables/:id',
+    asyncRoute(async (req, res) => {
+      const owner = await store.getTableOwner(paramStr(req.params.id));
+      if (!owner) {
+        res.status(404).json({ error: 'Table not found' });
+        return;
+      }
+      res.status(200).json({ copy: owner.ownerCopy });
+    }),
+  );
 
   app.post(
     '/test/tables',
@@ -718,6 +843,8 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         res.status(400).json({ error: 'seats must be an array of 4 entries' });
         return;
       }
+
+      if (await routeTableCreation(req, res)) return;
 
       let levels: [Rank, Rank] | undefined;
       if (Array.isArray(body.levels) && body.levels.length === 2) {
@@ -781,7 +908,9 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
         res.status(400).json({ error: 'deck must contain 108 valid card codes' });
         return;
       }
-      const ok = await manager.setNextDeck(paramStr(req.params.id), deck as CardCode[]);
+      const tableId = paramStr(req.params.id);
+      if (await routeToTableOwner(tableId, req, res)) return;
+      const ok = await manager.setNextDeck(tableId, deck as CardCode[]);
       if (!ok) {
         res.status(404).json({ error: 'Table not found' });
         return;
@@ -793,7 +922,9 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
   app.post(
     '/test/tables/:id/start',
     asyncRoute(async (req, res) => {
-      const ok = await manager.startNextHand(paramStr(req.params.id));
+      const tableId = paramStr(req.params.id);
+      if (await routeToTableOwner(tableId, req, res)) return;
+      const ok = await manager.startNextHand(tableId);
       if (!ok) {
         res.status(404).json({ error: 'Table not found or match over' });
         return;
@@ -825,12 +956,13 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
-  const voiceRelay = new VoiceRelayManager({
-    pingIntervalMs: options.pingIntervalMs,
-    pongTimeoutMs: options.pongTimeoutMs,
-  });
 
   server.on('upgrade', (request, socket, head) => {
+    if (stopping) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const url = new URL(request.url ?? '/', 'http://localhost');
     if (url.pathname !== '/ws' && url.pathname !== '/ws/voice') {
       socket.destroy();
@@ -846,13 +978,56 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
     const isVoice = url.pathname === '/ws/voice';
 
-    void manager.getTableByToken(token).then((found) => {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        if (!found) {
+    void (async () => {
+      const found = await manager.getTableByToken(token);
+      if (!found) {
+        wss.handleUpgrade(request, socket, head, (ws) => {
           ws.close(4000, 'Unknown token');
+        });
+        return;
+      }
+
+      let liveTable = manager.getOwnedTable(found.table.tableId);
+      const seat = found.seat;
+
+      if (!liveTable) {
+        const ownerCopy = found.table.ownerCopy;
+        if (ownerCopy && ownerCopy !== copyName) {
+          const copy = await store.getCopy(ownerCopy);
+          if (copy && !copy.stopping && Date.now() - copy.lastHeartbeat.getTime() < leaseTimeoutMs) {
+            wss.handleUpgrade(request, socket, head, (ws) => {
+              ws.send(JSON.stringify({ type: 'moved', copy: ownerCopy }));
+              ws.close(4002, 'Table runs on another copy');
+            });
+            return;
+          }
+        }
+        // Owner is dead/stopping/null or this copy: claim atomically on demand
+        const claimed = await store.claimTable(found.table.tableId, copyName, leaseTimeoutMs);
+        if (claimed) {
+          await manager.adoptTable(claimed);
+          liveTable = manager.getOwnedTable(found.table.tableId) ?? claimed;
+        } else {
+          // Another copy claimed it concurrently
+          const latestOwner = await store.getTableOwner(found.table.tableId);
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            if (latestOwner?.ownerCopy && latestOwner.ownerCopy !== copyName) {
+              ws.send(JSON.stringify({ type: 'moved', copy: latestOwner.ownerCopy }));
+              ws.close(4002, 'Table runs on another copy');
+            } else {
+              ws.close(1013, 'Try again');
+            }
+          });
           return;
         }
-        const { table, seat } = found;
+      }
+
+      const table = liveTable;
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        if (stopping) {
+          ws.close(1001, 'Server stopping');
+          return;
+        }
         if (isVoice) {
           if (!table.roomVoice) {
             ws.close(4003, 'Room voice is not enabled on this table');
@@ -871,6 +1046,12 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
           manager.unregisterConnection(table.tableId, seat, ws);
         });
       });
+    })().catch(() => {
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
     });
   });
 
@@ -881,19 +1062,81 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
 
-  const markStopping = () => {
-    stopping = true;
-  };
+  const isDocker = fs.existsSync('/.dockerenv') || process.env.DOCKER === '1';
+  const internalAddress =
+    options.internalAddress ??
+    process.env.INTERNAL_ADDRESS ??
+    (isDocker ? `http://${copyName}:${actualPort}` : `http://127.0.0.1:${actualPort}`);
 
   let closedOnce = false;
+  let heartbeatRunning = false;
+
+  const sendHeartbeatAndSweep = async () => {
+    if (closedOnce || heartbeatRunning) return;
+    heartbeatRunning = true;
+    try {
+      // R72: If this copy was frozen longer than the lease, evict all owned tables immediately
+      if (!manager.isLeaseValid()) {
+        manager.evictAllTables();
+        voiceRelay.closeAllRooms();
+      }
+      const load = resourceMonitor.getLoad();
+      await store.upsertCopyHeartbeat({
+        copyName,
+        address: internalAddress,
+        cpu: load.cpu,
+        memory: load.memory,
+        tablesCount: manager.getOwnedTableCount(),
+        stopping,
+      });
+      manager.recordHeartbeatSuccess();
+
+      if (!stopping && !closedOnce) {
+        const claimed = await store.claimOrphanedTables(copyName, leaseTimeoutMs, 100);
+        for (const t of claimed) {
+          if (stopping || closedOnce) break;
+          await manager.adoptTable(t);
+        }
+      }
+    } catch {
+      // Heartbeat failure will naturally expire lease if prolonged
+    } finally {
+      heartbeatRunning = false;
+    }
+  };
+
+  // Register initial heartbeat before restoring/claiming orphaned tables
+  await sendHeartbeatAndSweep();
+  await manager.restoreTables();
+  // Refresh heartbeat with restored table count
+  await sendHeartbeatAndSweep();
+
+  const heartbeatTimer = setInterval(() => {
+    void sendHeartbeatAndSweep();
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref();
+
+  const markStopping = () => {
+    stopping = true;
+    void store.markCopyStopping(copyName).catch(() => {});
+    void store.releaseOwnedTables(copyName).catch(() => {});
+  };
+
   const close = async () => {
     if (closedOnce) return;
     closedOnce = true;
     stopping = true;
+    clearInterval(heartbeatTimer);
     resourceMonitor.stop();
     voiceRelay.closeAll();
     manager.closeAll();
     wss.close();
+    try {
+      await store.markCopyStopping(copyName);
+      await store.releaseOwnedTables(copyName);
+    } catch {
+      // ignore if store is already closed
+    }
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();

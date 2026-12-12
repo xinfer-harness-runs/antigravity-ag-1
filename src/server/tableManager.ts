@@ -38,6 +38,9 @@ export interface CreateTableOptions {
 }
 
 export interface TableManagerOptions {
+  copyName?: string;
+  leaseTimeoutMs?: number;
+  onEvictTable?: (tableId: string) => void;
   defaultAiModel?: string;
   modelPlayerOptions?: ModelPlayerOptions;
   pingIntervalMs?: number;
@@ -89,6 +92,11 @@ export class TableManager {
   private pingTimer: NodeJS.Timeout | null = null;
   private closed = false;
 
+  private readonly copyName: string;
+  private readonly leaseTimeoutMs: number;
+  private readonly onEvictTable?: (tableId: string) => void;
+  private lastHeartbeatSuccessAt = Date.now();
+
   private readonly defaultAiModel: string;
   private readonly modelPlayerOptions: ModelPlayerOptions;
   private readonly pingIntervalMs: number;
@@ -98,11 +106,47 @@ export class TableManager {
     private readonly store: TableStore,
     options: TableManagerOptions = {},
   ) {
+    this.copyName = options.copyName ?? 'default';
+    this.leaseTimeoutMs = options.leaseTimeoutMs ?? 6000;
+    this.onEvictTable = options.onEvictTable;
     this.defaultAiModel = options.defaultAiModel ?? process.env.AI_MODEL ?? 'fake';
     this.modelPlayerOptions = options.modelPlayerOptions ?? {};
     this.pingIntervalMs = options.pingIntervalMs ?? 25_000;
     this.pongTimeoutMs = options.pongTimeoutMs ?? 60_000;
     this.startPingLoop();
+  }
+
+  recordHeartbeatSuccess(): void {
+    this.lastHeartbeatSuccessAt = Date.now();
+  }
+
+  isLeaseValid(): boolean {
+    return Date.now() - this.lastHeartbeatSuccessAt <= this.leaseTimeoutMs;
+  }
+
+  evictTable(tableId: string): void {
+    this.clearTableTimers(tableId);
+    this.tables.delete(tableId);
+    const tableConns = this.connections.get(tableId);
+    if (tableConns) {
+      for (const seatConns of tableConns.values()) {
+        for (const ws of [...seatConns]) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      this.connections.delete(tableId);
+    }
+    this.onEvictTable?.(tableId);
+  }
+
+  evictAllTables(): void {
+    for (const tableId of [...this.tables.keys()]) {
+      this.evictTable(tableId);
+    }
   }
 
   private startPingLoop(): void {
@@ -148,29 +192,46 @@ export class TableManager {
     return next;
   }
 
+  async adoptTable(table: TableRecord): Promise<void> {
+    if (this.closed) return;
+    table.ownerCopy = this.copyName;
+    if (!table.ownerEpoch) table.ownerEpoch = 1;
+    this.tables.set(table.tableId, table);
+    this.clearTableTimers(table.tableId);
+
+    if (
+      table.state.phase === 'play' ||
+      table.state.phase === 'tribute' ||
+      table.state.phase === 'returnTribute'
+    ) {
+      // R46 / R67: After a restart or takeover, the seat whose turn it was gets a full turn
+      this.scheduleTurnClock(table);
+      this.scheduleBotsAndAi(table);
+      await this.persistTable(table);
+    } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
+      const timer = setTimeout(() => {
+        this.nextHandTimers.delete(table.tableId);
+        if (!this.closed) {
+          void this.startNextHand(table.tableId);
+        }
+      }, 5000);
+      this.nextHandTimers.set(table.tableId, timer);
+    } else if (table.state.phase === 'matchOver' && table.state.winner !== null) {
+      await this.store.finalizeMatch(table.matchId, table.state.winner);
+    }
+  }
+
   async restoreTables(): Promise<void> {
+    // 1. Claim any orphaned tables (no live owner)
+    const claimed = await this.store.claimOrphanedTables(this.copyName, this.leaseTimeoutMs, 200);
+    for (const table of claimed) {
+      await this.adoptTable(table);
+    }
+    // 2. Also reload any active tables already owned by this copyName (e.g. same-hostname restart)
     const all = await this.store.listTables();
     for (const table of all) {
-      this.tables.set(table.tableId, table);
-      if (
-        table.state.phase === 'play' ||
-        table.state.phase === 'tribute' ||
-        table.state.phase === 'returnTribute'
-      ) {
-        // R46: After a restart, the seat whose turn it was gets a full turn from when the table goes on
-        this.scheduleTurnClock(table);
-        this.scheduleBotsAndAi(table);
-        await this.store.saveTable(table);
-      } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
-        const timer = setTimeout(() => {
-          this.nextHandTimers.delete(table.tableId);
-          if (!this.closed) {
-            void this.startNextHand(table.tableId);
-          }
-        }, 5000);
-        this.nextHandTimers.set(table.tableId, timer);
-      } else if (table.state.phase === 'matchOver' && table.state.winner !== null) {
-        await this.store.finalizeMatch(table.matchId, table.state.winner);
+      if (table.ownerCopy === this.copyName && !this.tables.has(table.tableId)) {
+        await this.adoptTable(table);
       }
     }
   }
@@ -212,10 +273,12 @@ export class TableManager {
       clockSeconds: options.clockSeconds ?? 30,
       botDelayMs: options.botDelayMs ?? 800,
       turnDeadline: null,
+      ownerCopy: this.copyName,
+      ownerEpoch: 1,
     };
 
     this.tables.set(table.tableId, table);
-    await this.store.saveTable(table);
+    await this.store.saveTable(table, 1);
 
     // If all 4 seats are already filled (e.g. test table or quick-start), create the match record
     if (!table.isPrivate && table.seats.every((s) => s.kind !== 'empty')) {
@@ -241,12 +304,14 @@ export class TableManager {
     });
   }
 
+  getOwnedTable(tableId: string): TableRecord | null {
+    return this.tables.get(tableId) ?? null;
+  }
+
   async getTable(tableId: string): Promise<TableRecord | null> {
     const cached = this.tables.get(tableId);
     if (cached) return cached;
-    const loaded = await this.store.getTable(tableId);
-    if (loaded) this.tables.set(loaded.tableId, loaded);
-    return loaded;
+    return this.store.getTable(tableId);
   }
 
   async getTableByToken(token: string): Promise<{ table: TableRecord; seat: Seat } | null> {
@@ -256,13 +321,28 @@ export class TableManager {
     if (cached) {
       return { table: cached, seat: found.seat };
     }
-    this.tables.set(found.table.tableId, found.table);
     return found;
   }
 
-  async saveTable(table: TableRecord): Promise<void> {
-    this.tables.set(table.tableId, table);
-    await this.store.saveTable(table);
+  private async persistTable(table: TableRecord): Promise<boolean> {
+    if (!this.isLeaseValid()) {
+      this.evictAllTables();
+      return false;
+    }
+    const ok = await this.store.saveTable(table, table.ownerEpoch ?? 1);
+    if (!ok) {
+      // R72: Fenced out by another copy — evict and do not broadcast
+      this.evictTable(table.tableId);
+      return false;
+    }
+    return true;
+  }
+
+  async saveTable(table: TableRecord): Promise<boolean> {
+    if (!this.tables.has(table.tableId)) {
+      this.tables.set(table.tableId, table);
+    }
+    return this.persistTable(table);
   }
 
   getOwnedTableCount(): number {
@@ -277,17 +357,16 @@ export class TableManager {
 
   async setNextDeck(tableId: string, deck: CardCode[]): Promise<boolean> {
     return this.runTableLocked(tableId, async () => {
-      const table = await this.getTable(tableId);
+      const table = this.tables.get(tableId);
       if (!table) return false;
       table.nextDeck = [...deck];
-      await this.store.saveTable(table);
-      return true;
+      return this.persistTable(table);
     });
   }
 
   async startNextHand(tableId: string): Promise<boolean> {
     return this.runTableLocked(tableId, async () => {
-      const table = await this.getTable(tableId);
+      const table = this.tables.get(tableId);
       if (!table) return false;
       if (table.state.phase === 'matchOver') return false;
 
@@ -314,6 +393,19 @@ export class TableManager {
       seatConns = new Set();
       tableConns.set(seat, seatConns);
     }
+
+    // R70: Close any older open connection for this seat with code 4001
+    for (const existing of [...seatConns]) {
+      if (existing !== ws) {
+        seatConns.delete(existing);
+        try {
+          existing.close(4001, 'Replaced by newer connection');
+        } catch {
+          // ignore
+        }
+      }
+    }
+
     seatConns.add(ws);
     this.lastPongAt.set(ws, Date.now());
 
@@ -388,7 +480,11 @@ export class TableManager {
     ws?: WebSocket,
   ): Promise<boolean> {
     return this.runTableLocked(tableId, async () => {
-      const table = await this.getTable(tableId);
+      if (!this.isLeaseValid()) {
+        this.evictAllTables();
+        return false;
+      }
+      const table = this.tables.get(tableId);
       if (!table) return false;
 
       let result;
@@ -407,57 +503,72 @@ export class TableManager {
         return false;
       }
 
-      await this.afterStateChange(table);
-      return true;
+      return this.afterStateChange(table);
     });
   }
 
-  private async afterStateChange(table: TableRecord): Promise<void> {
+  private async afterStateChange(table: TableRecord): Promise<boolean> {
     this.clearTableTimers(table.tableId);
 
-    if (
+    const isActiveTurnPhase =
       table.state.phase === 'play' ||
       table.state.phase === 'tribute' ||
-      table.state.phase === 'returnTribute'
-    ) {
-      this.scheduleTurnClock(table);
-      this.scheduleBotsAndAi(table);
+      table.state.phase === 'returnTribute';
+
+    if (isActiveTurnPhase) {
+      const ms = Math.max(100, table.clockSeconds * 1000);
+      table.turnDeadline = Date.now() + ms;
     } else {
       table.turnDeadline = null;
-      if (table.state.phase === 'matchOver' && table.state.winner !== null) {
-        await this.store.finalizeMatch(table.matchId, table.state.winner);
-      } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
-        // R15: deal next hand 5 seconds later
-        const timer = setTimeout(() => {
-          this.nextHandTimers.delete(table.tableId);
-          if (!this.closed) {
-            void this.startNextHand(table.tableId);
-          }
-        }, 5000);
-        this.nextHandTimers.set(table.tableId, timer);
-      }
     }
 
-    await this.store.saveTable(table);
+    // Persist with epoch fencing BEFORE broadcasting or triggering side effects (R68, R72)
+    const saved = await this.persistTable(table);
+    if (!saved) return false;
+
+    if (isActiveTurnPhase) {
+      this.scheduleTurnClock(table, true);
+      this.scheduleBotsAndAi(table);
+    } else if (table.state.phase === 'matchOver' && table.state.winner !== null) {
+      await this.store.finalizeMatch(table.matchId, table.state.winner);
+    } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
+      // R15: deal next hand 5 seconds later
+      const timer = setTimeout(() => {
+        this.nextHandTimers.delete(table.tableId);
+        if (!this.closed) {
+          void this.startNextHand(table.tableId);
+        }
+      }, 5000);
+      this.nextHandTimers.set(table.tableId, timer);
+    }
+
     this.broadcastState(table);
+    return true;
   }
 
-  private scheduleTurnClock(table: TableRecord): void {
+  private scheduleTurnClock(table: TableRecord, keepExistingDeadline = false): void {
     if (this.closed) return;
     const ms = Math.max(100, table.clockSeconds * 1000);
-    table.turnDeadline = Date.now() + ms;
+    if (!keepExistingDeadline || !table.turnDeadline) {
+      table.turnDeadline = Date.now() + ms;
+    }
+    const delay = Math.max(50, table.turnDeadline - Date.now());
 
     const timer = setTimeout(() => {
       this.clockTimers.delete(table.tableId);
       if (this.closed) return;
       void this.handleTurnTimeout(table.tableId);
-    }, ms);
+    }, delay);
     this.clockTimers.set(table.tableId, timer);
   }
 
   private async handleTurnTimeout(tableId: string): Promise<void> {
     await this.runTableLocked(tableId, async () => {
-      const table = await this.getTable(tableId);
+      if (!this.isLeaseValid()) {
+        this.evictAllTables();
+        return;
+      }
+      const table = this.tables.get(tableId);
       if (!table || this.closed) return;
       const state = table.state;
 
@@ -475,8 +586,8 @@ export class TableManager {
           }
           // R13: Human leader — server doesn't play, table waits without end
           state.timeout = { seat, action: 'wait' };
-          await this.store.saveTable(table);
-          this.broadcastState(table);
+          const saved = await this.persistTable(table);
+          if (saved) this.broadcastState(table);
           return;
         }
         // Following — server passes for the player
