@@ -1,4 +1,5 @@
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -13,9 +14,12 @@ import { createEmailService } from './email.js';
 import { createTurnstileVerifier } from './turnstile.js';
 import type { ModelPlayerOptions } from './aiPlayer.js';
 import { VoiceRelayManager } from './voiceRelay.js';
+import { ResourceMonitor, type ResourceLoad } from './metrics.js';
 
 export interface ServerOptions {
   port?: number;
+  copyName?: string;
+  internalAddress?: string;
   testMode?: boolean;
   buildLabel?: string;
   databaseUrl?: string;
@@ -32,13 +36,16 @@ export interface ServerOptions {
   turnstileVerifyFn?: (token: string) => Promise<boolean>;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  loadOverride?: ResourceLoad | null;
 }
 
 export interface ServerInstance {
   port: number;
+  copyName: string;
   server: http.Server;
   manager: TableManager;
   store: TableStore;
+  resourceMonitor: ResourceMonitor;
   markStopping: () => void;
   close: () => Promise<void>;
 }
@@ -95,17 +102,21 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
   await manager.restoreTables();
 
+  const copyName = options.copyName ?? process.env.COPY_NAME ?? os.hostname();
+  const resourceMonitor = new ResourceMonitor({ initialOverride: options.loadOverride });
   let stopping = false;
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health', (_req, res) => {
+    const load = resourceMonitor.getLoad();
+    const tables = manager.getOwnedTableCount();
     if (stopping) {
-      res.status(503).json({ ok: false });
+      res.status(503).json({ ok: false, copy: copyName, cpu: load.cpu, memory: load.memory, tables });
       return;
     }
-    res.status(200).json({ ok: true });
+    res.status(200).json({ ok: true, copy: copyName, cpu: load.cpu, memory: load.memory, tables });
   });
 
   app.get('/api/config', (_req, res) => {
@@ -879,6 +890,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     if (closedOnce) return;
     closedOnce = true;
     stopping = true;
+    resourceMonitor.stop();
     voiceRelay.closeAll();
     manager.closeAll();
     wss.close();
@@ -891,5 +903,5 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
     }
   };
 
-  return { port: actualPort, server, manager, store, markStopping, close };
+  return { port: actualPort, copyName, server, manager, store, resourceMonitor, markStopping, close };
 }

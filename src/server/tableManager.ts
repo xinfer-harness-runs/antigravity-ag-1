@@ -265,6 +265,16 @@ export class TableManager {
     await this.store.saveTable(table);
   }
 
+  getOwnedTableCount(): number {
+    let count = 0;
+    for (const t of this.tables.values()) {
+      if (t.state.phase !== 'matchOver') {
+        count++;
+      }
+    }
+    return count;
+  }
+
   async setNextDeck(tableId: string, deck: CardCode[]): Promise<boolean> {
     return this.runTableLocked(tableId, async () => {
       const table = await this.getTable(tableId);

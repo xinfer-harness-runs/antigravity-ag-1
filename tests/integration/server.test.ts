@@ -99,7 +99,13 @@ describe('game server integration', () => {
     const { url } = await startServer(false);
     const healthRes = await fetch(`${url}/health`);
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toEqual({ ok: true });
+    expect(await healthRes.json()).toMatchObject({
+      ok: true,
+      copy: expect.any(String),
+      cpu: expect.any(Number),
+      memory: expect.any(Number),
+      tables: expect.any(Number),
+    });
 
     const testRes = await fetch(`${url}/test/tables`, {
       method: 'POST',
