@@ -1076,11 +1076,12 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
 
-  const isDocker = fs.existsSync('/.dockerenv') || process.env.DOCKER === '1';
+  const useContainerHostname =
+    process.env.DOCKER === '1' && !options.copyName && !process.env.COPY_NAME && copyName === os.hostname();
   const internalAddress =
     options.internalAddress ??
     process.env.INTERNAL_ADDRESS ??
-    (isDocker ? `http://${copyName}:${actualPort}` : `http://127.0.0.1:${actualPort}`);
+    (useContainerHostname ? `http://${copyName}:${actualPort}` : `http://127.0.0.1:${actualPort}`);
 
   let closedOnce = false;
   let heartbeatRunning = false;

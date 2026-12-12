@@ -110,8 +110,21 @@ async function startCluster(extraEnv: Record<string, string> = {}): Promise<Clus
           });
         });
       }
-      // Give child processes a brief moment to finish marking themselves stopped
-      await new Promise((r) => setTimeout(r, 300));
+      // Wait until all spawned copy processes have actually exited
+      const waitDeadline = Date.now() + 5000;
+      while (Date.now() < waitDeadline) {
+        const anyAlive = copies.some((cp) => {
+          try {
+            process.kill(cp.pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (!anyAlive) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      killGroup('SIGKILL');
     },
   };
 }
