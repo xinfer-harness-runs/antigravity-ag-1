@@ -17,8 +17,9 @@ import {
   getAllowedReturnTributeCards,
   compareCardRank,
 } from '../rules/index.js';
-import type { TableRecord, TableStore, SeatInfo, SeatKind } from './store.js';
+import type { TableRecord, TableStore, SeatInfo, SeatKind, MatchSeatRecord } from './store.js';
 import { chooseBotAction, type SeatActionMessage } from './bot.js';
+import { createModelPlayer, getAiFallbackAction, type ModelPlayerOptions } from './aiPlayer.js';
 
 export interface CreateTableOptions {
   seats: (SeatKind | { userId: string })[];
@@ -33,6 +34,13 @@ export interface CreateTableOptions {
   isPrivate?: boolean;
   creatorId?: string | null;
   aiModel?: string | null;
+}
+
+export interface TableManagerOptions {
+  defaultAiModel?: string;
+  modelPlayerOptions?: ModelPlayerOptions;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
 }
 
 export interface ClientStateMessage {
@@ -65,14 +73,105 @@ export interface ClientStateMessage {
   clockSeconds: number;
 }
 
+const MAX_WS_BUFFERED_BYTES = 1_000_000;
+
 export class TableManager {
+  private readonly tables = new Map<string, TableRecord>();
+  private readonly tableLocks = new Map<string, Promise<unknown>>();
   private readonly connections = new Map<string, Map<Seat, Set<WebSocket>>>();
+  private readonly lastPongAt = new WeakMap<WebSocket, number>();
   private readonly clockTimers = new Map<string, NodeJS.Timeout>();
   private readonly botTimers = new Map<string, Map<Seat, NodeJS.Timeout>>();
+  private readonly aiAborts = new Map<string, Map<Seat, AbortController>>();
   private readonly nextHandTimers = new Map<string, NodeJS.Timeout>();
+  private pingTimer: NodeJS.Timeout | null = null;
   private closed = false;
 
-  constructor(private readonly store: TableStore) {}
+  private readonly defaultAiModel: string;
+  private readonly modelPlayerOptions: ModelPlayerOptions;
+  private readonly pingIntervalMs: number;
+  private readonly pongTimeoutMs: number;
+
+  constructor(
+    private readonly store: TableStore,
+    options: TableManagerOptions = {},
+  ) {
+    this.defaultAiModel = options.defaultAiModel ?? process.env.AI_MODEL ?? 'fake';
+    this.modelPlayerOptions = options.modelPlayerOptions ?? {};
+    this.pingIntervalMs = options.pingIntervalMs ?? 25_000;
+    this.pongTimeoutMs = options.pongTimeoutMs ?? 60_000;
+    this.startPingLoop();
+  }
+
+  private startPingLoop(): void {
+    this.pingTimer = setInterval(() => {
+      if (this.closed) return;
+      const now = Date.now();
+      for (const [tableId, tableConns] of this.connections.entries()) {
+        for (const [seat, seatConns] of tableConns.entries()) {
+          for (const ws of [...seatConns]) {
+            const last = this.lastPongAt.get(ws) ?? now;
+            if (now - last >= this.pongTimeoutMs) {
+              this.unregisterConnection(tableId, seat, ws);
+              try {
+                ws.terminate();
+              } catch {
+                // ignore
+              }
+              continue;
+            }
+            if (ws.readyState === ws.OPEN) {
+              try {
+                ws.ping();
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+    }, this.pingIntervalMs);
+    this.pingTimer.unref();
+  }
+
+  private runTableLocked<T>(tableId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tableLocks.get(tableId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.tableLocks.set(tableId, next);
+    next.finally(() => {
+      if (this.tableLocks.get(tableId) === next) {
+        this.tableLocks.delete(tableId);
+      }
+    });
+    return next;
+  }
+
+  async restoreTables(): Promise<void> {
+    const all = await this.store.listTables();
+    for (const table of all) {
+      this.tables.set(table.tableId, table);
+      if (
+        table.state.phase === 'play' ||
+        table.state.phase === 'tribute' ||
+        table.state.phase === 'returnTribute'
+      ) {
+        // R46: After a restart, the seat whose turn it was gets a full turn from when the table goes on
+        this.scheduleTurnClock(table);
+        this.scheduleBotsAndAi(table);
+        await this.store.saveTable(table);
+      } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
+        const timer = setTimeout(() => {
+          this.nextHandTimers.delete(table.tableId);
+          if (!this.closed) {
+            void this.startNextHand(table.tableId);
+          }
+        }, 5000);
+        this.nextHandTimers.set(table.tableId, timer);
+      } else if (table.state.phase === 'matchOver' && table.state.winner !== null) {
+        await this.store.finalizeMatch(table.matchId, table.state.winner);
+      }
+    }
+  }
 
   async createTable(options: CreateTableOptions): Promise<TableRecord> {
     const tableId = 't_' + crypto.randomBytes(6).toString('hex');
@@ -112,38 +211,83 @@ export class TableManager {
       turnDeadline: null,
     };
 
+    this.tables.set(table.tableId, table);
     await this.store.saveTable(table);
+
+    // If all 4 seats are already filled (e.g. test table or quick-start), create the match record
+    if (!table.isPrivate && table.seats.every((s) => s.kind !== 'empty')) {
+      await this.ensureMatchRecord(table);
+    }
+
     return table;
   }
 
+  async ensureMatchRecord(table: TableRecord): Promise<void> {
+    const existing = await this.store.getMatch(table.matchId);
+    if (existing) return;
+    const matchSeats = table.seats.map((s): MatchSeatRecord => ({
+      kind: s.kind === 'bot' ? 'bot' : s.kind === 'model' ? 'model' : 'user',
+      userId: s.userId,
+    })) as [MatchSeatRecord, MatchSeatRecord, MatchSeatRecord, MatchSeatRecord];
+    const rated = table.seats.every((s) => s.kind === 'user' && Boolean(s.userId));
+    await this.store.createMatch({
+      matchId: table.matchId,
+      tableId: table.tableId,
+      rated,
+      seats: matchSeats,
+    });
+  }
+
   async getTable(tableId: string): Promise<TableRecord | null> {
-    return this.store.getTable(tableId);
+    const cached = this.tables.get(tableId);
+    if (cached) return cached;
+    const loaded = await this.store.getTable(tableId);
+    if (loaded) this.tables.set(loaded.tableId, loaded);
+    return loaded;
   }
 
   async getTableByToken(token: string): Promise<{ table: TableRecord; seat: Seat } | null> {
-    return this.store.getTableByToken(token);
+    const found = await this.store.getTableByToken(token);
+    if (!found) return null;
+    const cached = this.tables.get(found.table.tableId);
+    if (cached) {
+      return { table: cached, seat: found.seat };
+    }
+    this.tables.set(found.table.tableId, found.table);
+    return found;
+  }
+
+  async saveTable(table: TableRecord): Promise<void> {
+    this.tables.set(table.tableId, table);
+    await this.store.saveTable(table);
   }
 
   async setNextDeck(tableId: string, deck: CardCode[]): Promise<boolean> {
-    const table = await this.store.getTable(tableId);
-    if (!table) return false;
-    table.nextDeck = [...deck];
-    await this.store.saveTable(table);
-    return true;
+    return this.runTableLocked(tableId, async () => {
+      const table = await this.getTable(tableId);
+      if (!table) return false;
+      table.nextDeck = [...deck];
+      await this.store.saveTable(table);
+      return true;
+    });
   }
 
   async startNextHand(tableId: string): Promise<boolean> {
-    const table = await this.store.getTable(tableId);
-    if (!table) return false;
-    if (table.state.phase === 'matchOver') return false;
+    return this.runTableLocked(tableId, async () => {
+      const table = await this.getTable(tableId);
+      if (!table) return false;
+      if (table.state.phase === 'matchOver') return false;
 
-    this.clearTableTimers(tableId);
-    const deck = table.nextDeck ?? shuffleDeck(createDeck());
-    table.nextDeck = null;
-    dealNextHand(table.state, deck);
-    this.afterStateChange(table);
-    await this.store.saveTable(table);
-    return true;
+      table.started = true;
+      await this.ensureMatchRecord(table);
+
+      this.clearTableTimers(tableId);
+      const deck = table.nextDeck ?? shuffleDeck(createDeck());
+      table.nextDeck = null;
+      dealNextHand(table.state, deck);
+      await this.afterStateChange(table);
+      return true;
+    });
   }
 
   registerConnection(table: TableRecord, seat: Seat, ws: WebSocket): void {
@@ -158,9 +302,15 @@ export class TableManager {
       tableConns.set(seat, seatConns);
     }
     seatConns.add(ws);
+    this.lastPongAt.set(ws, Date.now());
+
+    ws.on('pong', () => {
+      this.lastPongAt.set(ws, Date.now());
+    });
 
     // Send initial state immediately on connect
-    this.sendJson(ws, this.buildStateMessage(table, seat));
+    const live = this.tables.get(table.tableId) ?? table;
+    this.sendJson(ws, this.buildStateMessage(live, seat));
   }
 
   unregisterConnection(tableId: string, seat: Seat, ws: WebSocket): void {
@@ -198,49 +348,58 @@ export class TableManager {
         this.sendError(ws, 'badMessage', 'play message requires cards string array');
         return;
       }
-      this.processAction(table, seat, { type: 'play', cards: msg.cards }, ws);
+      void this.processAction(table.tableId, seat, { type: 'play', cards: msg.cards }, ws);
     } else if (type === 'pass') {
-      this.processAction(table, seat, { type: 'pass' }, ws);
+      void this.processAction(table.tableId, seat, { type: 'pass' }, ws);
     } else if (type === 'tribute') {
       if (typeof msg.card !== 'string') {
         this.sendError(ws, 'badMessage', 'tribute message requires card string');
         return;
       }
-      this.processAction(table, seat, { type: 'tribute', card: msg.card }, ws);
+      void this.processAction(table.tableId, seat, { type: 'tribute', card: msg.card }, ws);
     } else if (type === 'returnTribute') {
       if (typeof msg.card !== 'string') {
         this.sendError(ws, 'badMessage', 'returnTribute message requires card string');
         return;
       }
-      this.processAction(table, seat, { type: 'returnTribute', card: msg.card }, ws);
+      void this.processAction(table.tableId, seat, { type: 'returnTribute', card: msg.card }, ws);
     } else {
       this.sendError(ws, 'badMessage', `Unknown message type: ${String(type)}`);
     }
   }
 
-  processAction(table: TableRecord, seat: Seat, action: SeatActionMessage, ws?: WebSocket): boolean {
-    let result;
-    if (action.type === 'play') {
-      result = applyPlay(table.state, seat, action.cards);
-    } else if (action.type === 'pass') {
-      result = applyPass(table.state, seat);
-    } else if (action.type === 'tribute') {
-      result = applyTribute(table.state, seat, action.card);
-    } else {
-      result = applyReturnTribute(table.state, seat, action.card);
-    }
+  async processAction(
+    tableId: string,
+    seat: Seat,
+    action: SeatActionMessage,
+    ws?: WebSocket,
+  ): Promise<boolean> {
+    return this.runTableLocked(tableId, async () => {
+      const table = await this.getTable(tableId);
+      if (!table) return false;
 
-    if (!result.ok) {
-      this.sendError(ws, result.code, result.message);
-      return false;
-    }
+      let result;
+      if (action.type === 'play') {
+        result = applyPlay(table.state, seat, action.cards);
+      } else if (action.type === 'pass') {
+        result = applyPass(table.state, seat);
+      } else if (action.type === 'tribute') {
+        result = applyTribute(table.state, seat, action.card);
+      } else {
+        result = applyReturnTribute(table.state, seat, action.card);
+      }
 
-    this.afterStateChange(table);
-    void this.store.saveTable(table);
-    return true;
+      if (!result.ok) {
+        this.sendError(ws, result.code, result.message);
+        return false;
+      }
+
+      await this.afterStateChange(table);
+      return true;
+    });
   }
 
-  private afterStateChange(table: TableRecord): void {
+  private async afterStateChange(table: TableRecord): Promise<void> {
     this.clearTableTimers(table.tableId);
 
     if (
@@ -249,10 +408,12 @@ export class TableManager {
       table.state.phase === 'returnTribute'
     ) {
       this.scheduleTurnClock(table);
-      this.scheduleBots(table);
+      this.scheduleBotsAndAi(table);
     } else {
       table.turnDeadline = null;
-      if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
+      if (table.state.phase === 'matchOver' && table.state.winner !== null) {
+        await this.store.finalizeMatch(table.matchId, table.state.winner);
+      } else if (table.state.phase === 'handOver' && !table.isTest && !this.closed) {
         // R15: deal next hand 5 seconds later
         const timer = setTimeout(() => {
           this.nextHandTimers.delete(table.tableId);
@@ -264,6 +425,7 @@ export class TableManager {
       }
     }
 
+    await this.store.saveTable(table);
     this.broadcastState(table);
   }
 
@@ -275,61 +437,71 @@ export class TableManager {
     const timer = setTimeout(() => {
       this.clockTimers.delete(table.tableId);
       if (this.closed) return;
-      this.handleTurnTimeout(table);
+      void this.handleTurnTimeout(table.tableId);
     }, ms);
     this.clockTimers.set(table.tableId, timer);
   }
 
-  private handleTurnTimeout(table: TableRecord): void {
-    const state = table.state;
-    if (state.phase === 'play' && state.turn !== null) {
-      const seat = state.turn;
-      if (state.trick.top === null) {
-        // R13: Leading — server doesn't play, table waits without end
-        state.timeout = { seat, action: 'wait' };
-        // Keep turnDeadline in the past so clients display 0
-        void this.store.saveTable(table);
-        this.broadcastState(table);
+  private async handleTurnTimeout(tableId: string): Promise<void> {
+    await this.runTableLocked(tableId, async () => {
+      const table = await this.getTable(tableId);
+      if (!table || this.closed) return;
+      const state = table.state;
+
+      if (state.phase === 'play' && state.turn !== null) {
+        const seat = state.turn;
+        if (state.trick.top === null) {
+          // If AI player is leading and timed out, R42 plays lowest single card so it never waits
+          if (table.seats[seat].kind === 'model') {
+            const fb = getAiFallbackAction(state, seat);
+            if (fb && fb.type === 'play') {
+              applyPlay(state, seat, fb.cards);
+              await this.afterStateChange(table);
+              return;
+            }
+          }
+          // R13: Human leader — server doesn't play, table waits without end
+          state.timeout = { seat, action: 'wait' };
+          await this.store.saveTable(table);
+          this.broadcastState(table);
+          return;
+        }
+        // Following — server passes for the player
+        applyPass(state, seat);
+        state.timeout = { seat, action: 'pass' };
+        await this.afterStateChange(table);
         return;
       }
-      // Following — server passes for the player
-      applyPass(state, seat);
-      state.timeout = { seat, action: 'pass' };
-      this.afterStateChange(table);
-      void this.store.saveTable(table);
-      return;
-    }
 
-    if (state.phase === 'tribute' && state.pending.length > 0 && state.handLevel) {
-      const pendingSeats = [...state.pending];
-      let lastSeat: Seat = pendingSeats[0];
-      for (const seat of pendingSeats) {
-        const allowed = getAllowedTributeCards(state.hands[seat], state.handLevel);
-        applyTribute(state, seat, allowed[0]);
-        lastSeat = seat;
+      if (state.phase === 'tribute' && state.pending.length > 0 && state.handLevel) {
+        const pendingSeats = [...state.pending];
+        let lastSeat: Seat = pendingSeats[0];
+        for (const seat of pendingSeats) {
+          const allowed = getAllowedTributeCards(state.hands[seat], state.handLevel);
+          applyTribute(state, seat, allowed[0]);
+          lastSeat = seat;
+        }
+        state.timeout = { seat: lastSeat, action: 'tribute' };
+        await this.afterStateChange(table);
+        return;
       }
-      state.timeout = { seat: lastSeat, action: 'tribute' };
-      this.afterStateChange(table);
-      void this.store.saveTable(table);
-      return;
-    }
 
-    if (state.phase === 'returnTribute' && state.pending.length > 0 && state.handLevel) {
-      const pendingSeats = [...state.pending];
-      let lastSeat: Seat = pendingSeats[0];
-      for (const seat of pendingSeats) {
-        const allowed = getAllowedReturnTributeCards(state.hands[seat], state.handLevel);
-        const sorted = [...allowed].sort((a, b) => compareCardRank(a, b, state.handLevel!));
-        applyReturnTribute(state, seat, sorted[0]);
-        lastSeat = seat;
+      if (state.phase === 'returnTribute' && state.pending.length > 0 && state.handLevel) {
+        const pendingSeats = [...state.pending];
+        let lastSeat: Seat = pendingSeats[0];
+        for (const seat of pendingSeats) {
+          const allowed = getAllowedReturnTributeCards(state.hands[seat], state.handLevel);
+          const sorted = [...allowed].sort((a, b) => compareCardRank(a, b, state.handLevel!));
+          applyReturnTribute(state, seat, sorted[0]);
+          lastSeat = seat;
+        }
+        state.timeout = { seat: lastSeat, action: 'returnTribute' };
+        await this.afterStateChange(table);
       }
-      state.timeout = { seat: lastSeat, action: 'returnTribute' };
-      this.afterStateChange(table);
-      void this.store.saveTable(table);
-    }
+    });
   }
 
-  private scheduleBots(table: TableRecord): void {
+  private scheduleBotsAndAi(table: TableRecord): void {
     if (this.closed) return;
     let map = this.botTimers.get(table.tableId);
     if (!map) {
@@ -338,19 +510,91 @@ export class TableManager {
     }
 
     for (const seat of table.state.pending) {
-      if (table.seats[seat].kind !== 'bot') continue;
+      const kind = table.seats[seat].kind;
+      if (kind !== 'bot' && kind !== 'model') continue;
       if (map.has(seat)) continue;
 
       const timer = setTimeout(() => {
         map?.delete(seat);
         if (this.closed) return;
-        const action = chooseBotAction(table.state, seat);
-        if (action) {
-          this.processAction(table, seat, action);
+        if (kind === 'bot') {
+          const action = chooseBotAction(table.state, seat);
+          if (action) {
+            void this.processAction(table.tableId, seat, action);
+          }
+        } else {
+          void this.runAiSeatTurn(table.tableId, seat);
         }
       }, table.botDelayMs);
       map.set(seat, timer);
     }
+  }
+
+  private async runAiSeatTurn(tableId: string, seat: Seat): Promise<void> {
+    const table = await this.getTable(tableId);
+    if (!table || this.closed) return;
+    if (!table.state.pending.includes(seat)) return;
+
+    const stateSnapshot = this.buildStateMessage(table, seat);
+    const modelName = table.aiModel ?? this.defaultAiModel;
+    const player = createModelPlayer(modelName, this.modelPlayerOptions);
+
+    const ac = new AbortController();
+    let abortMap = this.aiAborts.get(tableId);
+    if (!abortMap) {
+      abortMap = new Map();
+      this.aiAborts.set(tableId, abortMap);
+    }
+    abortMap.set(seat, ac);
+
+    // Ensure AI call aborts before turn clock expires
+    const remainingMs = Math.max(200, (table.turnDeadline ?? Date.now() + table.clockSeconds * 1000) - Date.now() - 100);
+    const timeoutId = setTimeout(() => ac.abort(), remainingMs);
+
+    let chosen: SeatActionMessage | null = null;
+    try {
+      chosen = await player.chooseAction(stateSnapshot, ac.signal);
+    } catch {
+      chosen = null;
+    } finally {
+      clearTimeout(timeoutId);
+      abortMap.delete(seat);
+    }
+
+    if (this.closed) return;
+
+    // Try applying model's action; if missing or illegal, apply R42 fallback
+    if (chosen && this.isValidActionShape(chosen)) {
+      const ok = await this.processAction(tableId, seat, chosen);
+      if (ok) return;
+    }
+
+    // R42 fallback
+    await this.runTableLocked(tableId, async () => {
+      const current = await this.getTable(tableId);
+      if (!current || this.closed || !current.state.pending.includes(seat)) return;
+      const fallback = getAiFallbackAction(current.state, seat);
+      if (!fallback) return;
+      if (fallback.type === 'play') {
+        applyPlay(current.state, seat, fallback.cards);
+      } else if (fallback.type === 'pass') {
+        applyPass(current.state, seat);
+      } else if (fallback.type === 'tribute') {
+        applyTribute(current.state, seat, fallback.card);
+      } else {
+        applyReturnTribute(current.state, seat, fallback.card);
+      }
+      await this.afterStateChange(current);
+    });
+  }
+
+  private isValidActionShape(msg: unknown): msg is SeatActionMessage {
+    if (!msg || typeof msg !== 'object') return false;
+    const m = msg as Record<string, unknown>;
+    if (m.type === 'pass') return true;
+    if (m.type === 'play') return Array.isArray(m.cards) && m.cards.every((c) => typeof c === 'string');
+    if (m.type === 'tribute' || m.type === 'returnTribute') return typeof m.card === 'string';
+    return false;
   }
 
   private clearTableTimers(tableId: string): void {
@@ -364,6 +608,12 @@ export class TableManager {
       for (const t of bt.values()) clearTimeout(t);
       bt.clear();
       this.botTimers.delete(tableId);
+    }
+    const ab = this.aiAborts.get(tableId);
+    if (ab) {
+      for (const ac of ab.values()) ac.abort();
+      ab.clear();
+      this.aiAborts.delete(tableId);
     }
     const nt = this.nextHandTimers.get(tableId);
     if (nt) {
@@ -414,8 +664,24 @@ export class TableManager {
     if (!tableConns) return;
     for (const [seat, conns] of tableConns.entries()) {
       const msg = this.buildStateMessage(table, seat);
-      for (const ws of conns) {
-        this.sendJson(ws, msg);
+      const serialized = JSON.stringify(msg);
+      for (const ws of [...conns]) {
+        if (ws.readyState !== ws.OPEN) continue;
+        if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+          // R48: A connection that stops reading must not hold up its table
+          this.unregisterConnection(table.tableId, seat, ws);
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        try {
+          ws.send(serialized);
+        } catch {
+          // ignore send errors on broken sockets
+        }
       }
     }
   }
@@ -426,19 +692,31 @@ export class TableManager {
   }
 
   private sendJson(ws: WebSocket, payload: unknown): void {
-    if (ws.readyState === ws.OPEN) {
-      ws.send(JSON.stringify(payload));
+    if (ws.readyState === ws.OPEN && ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) {
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        // ignore
+      }
     }
   }
 
   closeAll(): void {
     this.closed = true;
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
     for (const t of this.clockTimers.values()) clearTimeout(t);
     this.clockTimers.clear();
     for (const m of this.botTimers.values()) {
       for (const t of m.values()) clearTimeout(t);
     }
     this.botTimers.clear();
+    for (const m of this.aiAborts.values()) {
+      for (const ac of m.values()) ac.abort();
+    }
+    this.aiAborts.clear();
     for (const t of this.nextHandTimers.values()) clearTimeout(t);
     this.nextHandTimers.clear();
     for (const tableConns of this.connections.values()) {

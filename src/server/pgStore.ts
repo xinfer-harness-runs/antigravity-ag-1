@@ -126,6 +126,31 @@ export class PostgresStore implements TableStore {
 
   // --- Tables ---
 
+  private serializeTable(table: TableRecord): string {
+    const plain = {
+      ...table,
+      state: {
+        ...table.state,
+        passedSinceTop: Array.from(table.state.passedSinceTop ?? []),
+        pendingTributeCards: Array.from(table.state.pendingTributeCards?.entries() ?? []),
+      },
+    };
+    return JSON.stringify(plain);
+  }
+
+  private deserializeTable(raw: any): TableRecord {
+    const passed = Array.isArray(raw?.state?.passedSinceTop) ? raw.state.passedSinceTop : [];
+    const pendingTrib = Array.isArray(raw?.state?.pendingTributeCards) ? raw.state.pendingTributeCards : [];
+    return {
+      ...raw,
+      state: {
+        ...raw.state,
+        passedSinceTop: new Set<Seat>(passed),
+        pendingTributeCards: new Map<Seat, any>(pendingTrib),
+      },
+    } as TableRecord;
+  }
+
   async saveTable(table: TableRecord): Promise<void> {
     const client = await this.pool.connect();
     try {
@@ -152,7 +177,7 @@ export class PostgresStore implements TableStore {
           table.creatorId,
           table.started,
           table.aiModel,
-          JSON.stringify(table),
+          this.serializeTable(table),
         ],
       );
 
@@ -180,7 +205,7 @@ export class PostgresStore implements TableStore {
   async getTable(tableId: string): Promise<TableRecord | null> {
     const res = await this.pool.query('SELECT data FROM tables WHERE table_id = $1', [tableId]);
     if (res.rows.length === 0) return null;
-    return res.rows[0].data as TableRecord;
+    return this.deserializeTable(res.rows[0].data);
   }
 
   async getTableByToken(token: string): Promise<{ table: TableRecord; seat: Seat } | null> {
@@ -195,14 +220,14 @@ export class PostgresStore implements TableStore {
     );
     if (res.rows.length === 0) return null;
     return {
-      table: res.rows[0].data as TableRecord,
+      table: this.deserializeTable(res.rows[0].data),
       seat: res.rows[0].seat as Seat,
     };
   }
 
   async listTables(): Promise<TableRecord[]> {
     const res = await this.pool.query('SELECT data FROM tables');
-    return res.rows.map((r) => r.data as TableRecord);
+    return res.rows.map((r) => this.deserializeTable(r.data));
   }
 
   // --- Users & Sessions ---
