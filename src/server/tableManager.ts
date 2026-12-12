@@ -30,6 +30,9 @@ export interface CreateTableOptions {
   clockSeconds?: number;
   botDelayMs?: number;
   isTest?: boolean;
+  isPrivate?: boolean;
+  creatorId?: string | null;
+  aiModel?: string | null;
 }
 
 export interface ClientStateMessage {
@@ -77,11 +80,14 @@ export class TableManager {
 
     const seats = options.seats.map((entry, idx) => {
       const seat = idx as Seat;
-      const kind: SeatKind = typeof entry === 'string' ? entry : 'open';
-      const token = kind === 'open' ? crypto.randomBytes(16).toString('hex') : null;
-      const defaultName = kind === 'bot' ? `Bot ${idx + 1}` : `Player ${idx + 1}`;
+      const isUserObj = typeof entry === 'object' && entry !== null && 'userId' in entry;
+      const kind: SeatKind = isUserObj ? 'user' : entry;
+      const userId = isUserObj ? entry.userId : null;
+      const token = kind === 'open' || kind === 'user' ? crypto.randomBytes(16).toString('hex') : null;
+      const defaultName =
+        kind === 'bot' ? `Bot ${idx + 1}` : kind === 'model' ? `AI ${idx + 1}` : kind === 'empty' ? '' : `Player ${idx + 1}`;
       const displayName = options.displayNames?.[idx] || defaultName;
-      return { seat, kind, token, displayName } satisfies SeatInfo;
+      return { seat, kind, token, userId, displayName } satisfies SeatInfo;
     }) as [SeatInfo, SeatInfo, SeatInfo, SeatInfo];
 
     const state = createMatchState({
@@ -94,6 +100,10 @@ export class TableManager {
       tableId,
       matchId,
       isTest: Boolean(options.isTest),
+      isPrivate: Boolean(options.isPrivate),
+      creatorId: options.creatorId ?? null,
+      started: false,
+      aiModel: options.aiModel ?? null,
       seats,
       state,
       nextDeck: options.deck ? [...options.deck] : null,

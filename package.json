@@ -17,6 +17,8 @@
   },
   "dependencies": {
     "express": "^4.21.2",
+    "nodemailer": "^10.6.6",
+    "pg": "^8.23.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "ws": "^8.18.0"
@@ -25,6 +27,8 @@
     "@playwright/test": "^1.50.1",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/ws": "^8.5.14",
