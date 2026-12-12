@@ -398,12 +398,16 @@ export class VoiceRoomController {
     this.scriptNode = scriptNode;
   }
 
-  private connectSocket(seq: number): void {
+  private connectSocket(seq: number, targetCopy: string | null = null): void {
     if (seq !== this.sessionSeq || !this.seatToken) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/voice?token=${encodeURIComponent(this.seatToken)}`);
+    const copyParam = targetCopy ? `&copy=${encodeURIComponent(targetCopy)}` : '';
+    const ws = new WebSocket(
+      `${proto}//${window.location.host}/ws/voice?token=${encodeURIComponent(this.seatToken)}${copyParam}`,
+    );
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    let movedToCopy: string | null = null;
 
     ws.onopen = () => {
       if (seq !== this.sessionSeq) {
@@ -417,6 +421,17 @@ export class VoiceRoomController {
 
     ws.onmessage = (event) => {
       if (seq !== this.sessionSeq) return;
+      if (typeof event.data === 'string') {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'moved' && typeof msg.copy === 'string') {
+            movedToCopy = msg.copy;
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
       if (!(event.data instanceof ArrayBuffer)) return;
       const decoded = decodeVoicePacket(new Uint8Array(event.data));
       if (!decoded) return;
@@ -430,11 +445,19 @@ export class VoiceRoomController {
       if (seq !== this.sessionSeq) return;
       this.connected = false;
       this.emit();
-      if (ev.code === 4000 || ev.code === 4003) return;
+      if (ev.code === 4000 || ev.code === 4001 || ev.code === 4003) return;
+      if (ev.code === 4002 && movedToCopy) {
+        this.reconnectAttempt = 0;
+        const nextCopy = movedToCopy;
+        this.reconnectTimer = window.setTimeout(() => {
+          this.connectSocket(seq, nextCopy);
+        }, 50);
+        return;
+      }
       this.reconnectAttempt += 1;
       const delay = Math.min(5000, 300 * Math.pow(1.6, this.reconnectAttempt)) + Math.random() * 250;
       this.reconnectTimer = window.setTimeout(() => {
-        this.connectSocket(seq);
+        this.connectSocket(seq, null);
       }, delay);
     };
   }

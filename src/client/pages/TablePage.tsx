@@ -85,16 +85,18 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
     }
   }, [state?.roomVoice, state?.seat, tableId, token]);
 
-  // Connect WebSocket with automatic reconnect
+  // Connect WebSocket with automatic reconnect and moved (4002) copy routing
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+    let targetCopy: string | null = null;
 
     const connect = () => {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`);
+      const copyParam = targetCopy ? `&copy=${encodeURIComponent(targetCopy)}` : '';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}${copyParam}`);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -104,6 +106,10 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data);
+          if (msg.type === 'moved' && typeof msg.copy === 'string') {
+            targetCopy = msg.copy;
+            return;
+          }
           if (msg.type === 'state') {
             const nextState = msg as TableState;
             const handKey = `${nextState.phase}:${nextState.hand.join(',')}`;
@@ -121,8 +127,17 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (closed) return;
+        // R70: Replaced by a newer connection — do not fight it
+        if (ev.code === 4001 || ev.code === 4000) return;
+        if (ev.code === 4002 && targetCopy) {
+          attempt = 0;
+          reconnectTimer = window.setTimeout(connect, 50);
+          return;
+        }
+        // Clear pinned copy on unexpected drop so proxy routes to a healthy copy
+        targetCopy = null;
         attempt++;
         const delay = Math.min(5000, 300 * Math.pow(1.6, attempt)) + Math.random() * 300;
         reconnectTimer = window.setTimeout(connect, delay);
