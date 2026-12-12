@@ -176,6 +176,10 @@ export const TEXT = {
     passwordResetUnavailable: 'Password reset is not available because no email provider is configured.',
     inviteSent: 'Invitation sent.',
     signInToViewTable: 'Please sign in to view or join this private table.',
+    roomVoice: 'Room voice',
+    mute: 'Mute',
+    roomVolume: 'Room volume',
+    micNeededAlert: 'Room voice needs the microphone. Please allow microphone access and try again.',
   },
   zh: {
     brand: '掼蛋',
@@ -243,5 +247,9 @@ export const TEXT = {
     passwordResetUnavailable: '未配置邮件服务，暂不支持重置密码。',
     inviteSent: '邀请已发送。',
     signInToViewTable: '请先登录以查看或加入此私人牌桌。',
+    roomVoice: '房间语音',
+    mute: '静音',
+    roomVolume: '房间音量',
+    micNeededAlert: '房间语音需要麦克风。请允许麦克风权限后重试。',
   },
 } as const;

@@ -1181,3 +1181,78 @@ h3,
     padding: 22px 18px 18px;
   }
 }
+
+/* Room voice controls (R54-R58) */
+.room-voice-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #f5f3e9;
+  font-size: 14px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.room-voice-toggle input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.voice-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.voice-controls-compact {
+  margin: 0;
+  padding: 4px 10px;
+  gap: 8px;
+  background-color: var(--paper);
+}
+
+.voice-mute-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.voice-mute-active {
+  background-color: #c62828;
+  border-color: #b71c1c;
+  color: #ffffff;
+}
+
+.voice-volume-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.voice-volume-slider {
+  width: 100px;
+  accent-color: var(--felt);
+  cursor: pointer;
+}
+
+.voice-volume-value {
+  min-width: 26px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}

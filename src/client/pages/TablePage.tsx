@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type CardCode,
   type Rank,
@@ -20,7 +20,9 @@ import {
   seatRoleTitle,
 } from '../i18n.js';
 import { CardFace } from '../components/CardFace.js';
+import { VoiceControls } from '../components/VoiceControls.js';
 import { playWarningSound } from '../sound.js';
+import { voiceRoom } from '../voiceRoom.js';
 
 interface TableState {
   type: 'state';
@@ -50,6 +52,7 @@ interface TableState {
   timeout: { seat: Seat; action: 'pass' | 'tribute' | 'returnTribute' | 'wait' } | null;
   turnDeadline: number | null;
   clockSeconds: number;
+  roomVoice?: boolean;
 }
 
 interface TablePageProps {
@@ -60,6 +63,7 @@ interface TablePageProps {
 
 export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) => {
   const t = TEXT[lang];
+  const voiceSnap = useSyncExternalStore(voiceRoom.subscribe, voiceRoom.getSnapshot);
   const [state, setState] = useState<TableState | null>(null);
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
   const [now, setNow] = useState(() => Date.now());
@@ -74,6 +78,12 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
   const prevHandKeyRef = useRef<string>('');
   const prevTimeoutKeyRef = useRef<string>('');
   const timeoutClearTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (state?.roomVoice) {
+      void voiceRoom.joinRoom(tableId, token, state.seat);
+    }
+  }, [state?.roomVoice, state?.seat, tableId, token]);
 
   // Connect WebSocket with automatic reconnect
   useEffect(() => {
@@ -463,6 +473,8 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
     );
   };
 
+  const showRoomVoice = Boolean(state?.roomVoice) || voiceSnap.tableId === tableId;
+
   return (
     <main className="table-main">
       <div className="table-status-bar">
@@ -476,6 +488,7 @@ export const TablePage: React.FC<TablePageProps> = ({ tableId, token, lang }) =>
           <div role="timer" aria-label={t.timeLeftLabel} className="status-pill status-timer">
             {timeLeftText}
           </div>
+          {showRoomVoice ? <VoiceControls lang={lang} compact /> : null}
         </div>
         <div className="status-row-secondary">
           {tributeStatusText ? (

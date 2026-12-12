@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { TEXT, type Lang } from '../i18n.js';
 import { authHeaders, type AuthUser, type PublicAuthConfig } from '../auth.js';
 import { TurnstileWidget } from '../components/TurnstileWidget.js';
+import { VoiceControls } from '../components/VoiceControls.js';
+import { voiceRoom } from '../voiceRoom.js';
 
 interface SeatSummary {
   seat: number;
@@ -14,6 +16,7 @@ interface TableLobbyData {
   tableId: string;
   matchId: string;
   isPrivate: boolean;
+  roomVoice: boolean;
   creatorId: string | null;
   started: boolean;
   seats: SeatSummary[];
@@ -42,6 +45,7 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [resetSig, setResetSig] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [micAlert, setMicAlert] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -74,6 +78,12 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
     }, 1500);
     return () => window.clearInterval(id);
   }, [auth, fetchTable]);
+
+  useEffect(() => {
+    if (table?.roomVoice && table.mySeat !== null && table.mySeatToken) {
+      void voiceRoom.joinRoom(table.tableId, table.mySeatToken, table.mySeat);
+    }
+  }, [table?.roomVoice, table?.tableId, table?.mySeat, table?.mySeatToken]);
 
   if (!auth) {
     return (
@@ -141,7 +151,16 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
     if (busy) return;
     setBusy(true);
     setError(null);
+    setMicAlert(false);
     try {
+      if (table?.roomVoice) {
+        const ok = await voiceRoom.acquireMicrophone();
+        if (!ok) {
+          setMicAlert(true);
+          setBusy(false);
+          return;
+        }
+      }
       const res = await fetch(`/api/tables/${encodeURIComponent(tableId)}/join`, {
         method: 'POST',
         headers: authHeaders(auth.token),
@@ -150,6 +169,10 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
         const data = await res.json().catch(() => ({}));
         setError(typeof data.error === 'string' ? data.error : 'Could not join table');
       } else {
+        const data = (await res.json()) as { seat: number; seatToken: string };
+        if (table?.roomVoice && data.seatToken) {
+          void voiceRoom.joinRoom(tableId, data.seatToken, data.seat);
+        }
         await fetchTable();
       }
     } catch {
@@ -227,6 +250,8 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
               ))}
             </ul>
 
+            {table.roomVoice && isSeated ? <VoiceControls lang={lang} /> : null}
+
             {isCreator ? (
               <div className="private-creator-controls">
                 <form className="sheet-form" onSubmit={handleInvite}>
@@ -298,6 +323,11 @@ export const PrivateTablePage: React.FC<PrivateTablePageProps> = ({
           </>
         ) : null}
 
+        {micAlert ? (
+          <div role="alert" className="sheet-error">
+            {t.micNeededAlert}
+          </div>
+        ) : null}
         {notice ? <p className="sheet-notice">{notice}</p> : null}
         {error ? <p className="sheet-error">{error}</p> : null}
       </section>

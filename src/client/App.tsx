@@ -15,6 +15,7 @@ import { SignUpPage } from './pages/SignUpPage.js';
 import { SignInPage } from './pages/SignInPage.js';
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage.js';
 import { PrivateTablePage } from './pages/PrivateTablePage.js';
+import { voiceRoom } from './voiceRoom.js';
 
 function getCurrentLocation(): { pathname: string; search: string } {
   return { pathname: window.location.pathname, search: window.location.search };
@@ -116,6 +117,19 @@ export const App: React.FC = () => {
 
   const playMatch = loc.pathname.match(/^\/play\/([^/]+)$/);
   const tableMatch = loc.pathname.match(/^\/tables\/([^/]+)$/);
+  const activeRouteTableId = playMatch
+    ? decodeURIComponent(playMatch[1])
+    : tableMatch
+      ? decodeURIComponent(tableMatch[1])
+      : null;
+
+  useEffect(() => {
+    const currentVoiceTable = voiceRoom.getSnapshot().tableId;
+    if (currentVoiceTable && activeRouteTableId !== currentVoiceTable) {
+      voiceRoom.leaveRoom();
+    }
+  }, [activeRouteTableId]);
+
   const params = new URLSearchParams(loc.search);
   const seatToken = params.get('token') ?? '';
 

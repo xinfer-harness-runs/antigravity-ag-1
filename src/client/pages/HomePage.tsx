@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { TEXT, type Lang } from '../i18n.js';
 import { authHeaders, type AuthUser } from '../auth.js';
+import { voiceRoom } from '../voiceRoom.js';
 
 interface InvitationItem {
   tableId: string;
@@ -19,6 +20,8 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, auth, onStartTable, on
   const t = TEXT[lang];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [micAlert, setMicAlert] = useState(false);
+  const [roomVoice, setRoomVoice] = useState(true);
   const [invitations, setInvitations] = useState<InvitationItem[]>([]);
 
   useEffect(() => {
@@ -58,6 +61,7 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, auth, onStartTable, on
     if (!auth || busy) return;
     setBusy(true);
     setError(null);
+    setMicAlert(false);
     try {
       const res = await fetch('/api/tables', {
         method: 'POST',
@@ -79,16 +83,28 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, auth, onStartTable, on
     if (!auth || busy) return;
     setBusy(true);
     setError(null);
+    setMicAlert(false);
     try {
+      if (roomVoice) {
+        const ok = await voiceRoom.acquireMicrophone();
+        if (!ok) {
+          setMicAlert(true);
+          setBusy(false);
+          return;
+        }
+      }
       const res = await fetch('/api/tables', {
         method: 'POST',
         headers: authHeaders(auth.token),
-        body: JSON.stringify({ private: true }),
+        body: JSON.stringify({ private: true, roomVoice }),
       });
       if (!res.ok) {
         throw new Error('Failed to create private table');
       }
-      const data = (await res.json()) as { tableId: string };
+      const data = (await res.json()) as { tableId: string; seat: number; seatToken: string };
+      if (roomVoice && data.seatToken) {
+        void voiceRoom.joinRoom(data.tableId, data.seatToken, data.seat ?? 0);
+      }
       onNavigate(`/tables/${encodeURIComponent(data.tableId)}`);
     } catch {
       setError(lang === 'zh' ? '创建私人牌桌失败，请重试。' : 'Could not create a private table. Please try again.');
@@ -154,6 +170,22 @@ export const HomePage: React.FC<HomePageProps> = ({ lang, auth, onStartTable, on
               >
                 {t.createPrivateTable}
               </button>
+              <label className="room-voice-toggle">
+                <input
+                  type="checkbox"
+                  checked={roomVoice}
+                  onChange={(e) => {
+                    setRoomVoice(e.target.checked);
+                    if (!e.target.checked) setMicAlert(false);
+                  }}
+                />
+                <span>{t.roomVoice}</span>
+              </label>
+              {micAlert ? (
+                <div role="alert" className="home-error">
+                  {t.micNeededAlert}
+                </div>
+              ) : null}
               {error ? <p className="home-error">{error}</p> : null}
             </div>
           )}
