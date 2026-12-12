@@ -82,7 +82,7 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
 
   await store.init();
 
-  const copyName = options.copyName ?? process.env.COPY_NAME ?? os.hostname();
+  const copyName = options.copyName || process.env.COPY_NAME || os.hostname() || `copy-${process.pid}`;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 2000;
   const leaseTimeoutMs = options.leaseTimeoutMs ?? 6000;
   const resourceMonitor = new ResourceMonitor({ initialOverride: options.loadOverride });
@@ -834,6 +834,20 @@ export async function createServerInstance(options: ServerOptions = {}): Promise
       res.status(200).json({ copy: owner.ownerCopy });
     }),
   );
+
+  app.post('/test/load', (req, res) => {
+    const cpu = req.body?.cpu;
+    const memory = req.body?.memory;
+    if (cpu === null && memory === null) {
+      resourceMonitor.setOverride(null);
+    } else if (typeof cpu === 'number' && typeof memory === 'number') {
+      resourceMonitor.setOverride({ cpu, memory });
+    } else {
+      res.status(400).json({ error: 'cpu and memory numbers (or both null) are required' });
+      return;
+    }
+    res.status(200).json({ ok: true, ...resourceMonitor.getLoad() });
+  });
 
   app.post(
     '/test/tables',

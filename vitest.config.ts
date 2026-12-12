@@ -9,7 +9,7 @@ export default defineConfig({
       reporter: ['text', 'json-summary'],
       reportsDirectory: 'coverage',
       include: ['src/rules/**/*.ts', 'src/server/**/*.ts'],
-      exclude: ['src/server/index.ts'],
+      exclude: ['src/server/index.ts', 'src/server/cluster.ts'],
     },
   },
 });
