@@ -30,6 +30,7 @@ async function startCluster(extraEnv: Record<string, string> = {}): Promise<Clus
   const port = await getFreePort();
   const proc = spawn('pnpm', ['start:cluster'], {
     cwd: process.cwd(),
+    detached: true,
     env: {
       ...process.env,
       PORT: String(port),
@@ -79,23 +80,38 @@ async function startCluster(extraEnv: Record<string, string> = {}): Promise<Clus
     proxyWsUrl: `ws://127.0.0.1:${port}`,
     copies,
     async stop() {
+      const killGroup = (sig: NodeJS.Signals) => {
+        if (proc.pid) {
+          try {
+            process.kill(-proc.pid, sig);
+          } catch {
+            // ignore
+          }
+        }
+        for (const cp of copies) {
+          try {
+            process.kill(cp.pid, sig);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      killGroup('SIGTERM');
       if (proc.exitCode === null) {
-        proc.kill('SIGTERM');
         await new Promise<void>((resolve) => {
           const t = setTimeout(() => {
-            try {
-              proc.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
+            killGroup('SIGKILL');
             resolve();
-          }, 8000);
+          }, 5000);
           proc.once('exit', () => {
             clearTimeout(t);
             resolve();
           });
         });
       }
+      // Give child processes a brief moment to finish marking themselves stopped
+      await new Promise((r) => setTimeout(r, 300));
     },
   };
 }
