@@ -1,0 +1,13 @@
+{
+  "commit": "85f0a21272e41c39c1ae72fd13cb0f7e4a71addd",
+  "at": "2026-12-12T15:58:47.710Z",
+  "ok": false,
+  "steps": [
+    {
+      "step": "policy",
+      "ok": false,
+      "ms": 3929,
+      "detail": "docker compose config failed: compose file \"/home/sam/projects/harness-runs/antigravity/ag-1-ci/compose.yaml\" is invalid: open /home/sam/projects/harness-runs/antigravity/ag-1-ci/compose.yaml: no such file or directory"
+    }
+  ]
+}
