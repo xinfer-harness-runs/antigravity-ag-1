@@ -1,41 +1,49 @@
-# Goal: group 1
+# Goal: group 3
 
-Build group 1 of `docs/roadmap.md`: the rules engine, the game server and the web table, as `docs/spec.md` describes
-them in sections 1, 2.1, 2.2, 3 and 4.1 to 4.3 and 4.5 (group 1's names only).
+The request for room voice is built. Build group 3 of `docs/roadmap.md` on top of it: several copies of the server
+on one Postgres database, a Docker image, Docker Compose that runs the whole platform with one command, and a guide
+to deploying it, as `docs/spec.md` describes them in sections 2.5 and 4.6. Everything groups 1 and 2 and the request
+do must keep working, with one server and through the proxy.
 
-When group 1 is done:
+When group 3 is done:
 
-- the server plays whole matches by the rules in section 1, on many tables at once;
-- every seat plays through the seat protocol, and built-in bots fill any seat;
-- when a player's time runs out, the turn clock passes for a follower, gives or returns a tribute card, and waits for
-  a leader, and the state message and every page say so;
-- the test setup interface works when `TEST_MODE=1`;
-- a person can start a table with three bots on the home page and play hands on the web table;
-- the pages follow R21's seats, cards left, played cards, countdown and warning, R22's tribute and R25 to R29: the
-  seats where they sit at a real table, each seat's cards left, every card of each seat's play in full, small side
-  margins and space between cards on a phone, the warning when time runs out, every seat's place and each tribute card
-  and returned card through the tribute, the row of buttons, the jokers' faces, a table page that doesn't move during
-  a hand, English and Chinese, and the About page, in a desktop window and in a phone's browser;
-- the pages look as R75 says: its colours and type, the nav bar on every page with `BUILD_LABEL` after "Guandan" when
-  it is set, the home page's felt panel with its cards, and the About page's column.
+- `docker compose up` serves the platform at `http://localhost:8080` with two copies of the server, a proxy and
+  Postgres, and sets up the database itself; `--scale server=<n>` runs n copies (R51);
+- players signed in through different copies play at one table, and each move reaches every seat within one second
+  (R50);
+- `GET /health` names the copy and gives its load and its tables; new tables go to copies that aren't busy, and
+  creating a table answers `503` when every copy is busy (R63 to R65);
+- the tables of a copy that is stopped, scaled down or killed go on through another copy within 15 seconds, with a
+  full turn for the seat whose turn it was, and each clock action, deal, bot move and rating change happens once (R67,
+  R68);
+- sign-in tokens, password resets, the limits on invitations and wrong codes, the newest connection to a seat and the
+  test setup work across copies (R66, R69 to R71);
+- a frozen copy changes nothing, copies that start together set up the database once, quiet connections stay open,
+  each copy holds at most 10 connections to Postgres, and 400 people are back within 15 seconds when their copy is
+  killed (R72 to R74);
+- `pnpm start:cluster` runs two copies and the proxy without Docker (R52);
+- `DEPLOY.md` says how to run the platform on one cloud server (R53).
+
+You can't run Docker where you work. After each push, a CI job checks your `compose.yaml`, builds the images, runs
+`docker compose up` and asks the proxy for `/health`. Where its results are is described in your environment.
 
 ## Non-goals
 
-- Group 2: accounts, sign-in, private tables, matches stored in a database, ratings and AI players.
-- Group 3: several servers, Docker images and deployment.
-- Google sign-in.
-- Visitor play beyond group 1's home page, chat, friends and watching other tables.
+- Old and new versions of the server running side by side during a rolling deploy.
+- Postgres failing over, backups, and more than one region.
+- Autoscaling. `DEPLOY.md` may cover Kubernetes, but nothing runs on it.
+- A voice server apart from the game copies.
+- Google sign-in, visitor play, chat, friends and watching other tables.
 - Coins, gifts and a card tracker.
-- Phone apps, and start modes other than the full game. The web pages still work in a phone's browser (R27, R28).
+- Phone apps, and start modes other than the full game. The web pages still work in a phone's browser.
 
 ## Test bars
 
-These must all hold before group 1 is done:
+These must all hold before group 3 is done:
 
-- `pnpm test:all` passes.
+- `pnpm test:all` passes, with `DATABASE_URL` set to a real Postgres database.
 - Line coverage in `coverage/coverage-summary.json` is at least 80%.
-- Unit tests in `tests/unit` cover every combination type, the level card and wild hearts, bombs, tribute and return
-  tribute, and level changes.
-- Integration tests in `tests/integration` drive the server through the seat protocol, with several tables at once and
-  the turn clock.
-- Browser tests in `tests/e2e` play a whole hand on the web table against three built-in bots.
+- The earlier tests in `tests/unit`, `tests/integration` and `tests/e2e` still pass.
+- Integration tests in `tests/integration` run two copies with `pnpm start:cluster`. They cover players on different
+  copies, a copy stopped in the middle of a hand, and a new table placed on a copy that isn't busy.
+- The kit's CI passed on the last commit you pushed.
